@@ -1,0 +1,169 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+
+	"github.com/Tuhin-SnapD/shardx/internal/index"
+)
+
+const maxRequestBody = 1<<20 + 512
+
+type Handler struct {
+	engine *index.Engine
+	logger *slog.Logger
+}
+
+type searchResponse struct {
+	Hits []index.SearchHit `json:"hits"`
+}
+
+type healthResponse struct {
+	Status string      `json:"status"`
+	Stats  index.Stats `json:"index"`
+}
+
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+func New(engine *index.Engine, logger *slog.Logger) http.Handler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	handler := &Handler{engine: engine, logger: logger}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", handler.health)
+	mux.HandleFunc("GET /v1/documents/{id}", handler.getDocument)
+	mux.HandleFunc("PUT /v1/documents/{id}", handler.putDocument)
+	mux.HandleFunc("DELETE /v1/documents/{id}", handler.deleteDocument)
+	mux.HandleFunc("GET /v1/search", handler.search)
+	return mux
+}
+
+func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, healthResponse{Status: "ok", Stats: h.engine.Stats()})
+}
+
+func (h *Handler) getDocument(w http.ResponseWriter, request *http.Request) {
+	document, err := h.engine.GetDocument(request.Context(), request.PathValue("id"))
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, document)
+}
+
+func (h *Handler) putDocument(w http.ResponseWriter, request *http.Request) {
+	var document index.Document
+	if err := decodeDocument(w, request, &document); err != nil {
+		status := http.StatusBadRequest
+		message := "invalid JSON document"
+		if IsRequestTooLarge(err) {
+			status = http.StatusRequestEntityTooLarge
+			message = "request body is too large"
+		}
+		writeJSON(w, status, errorResponse{Error: message})
+		return
+	}
+	pathID := request.PathValue("id")
+	if document.ID != "" && document.ID != pathID {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "document id must match the URL"})
+		return
+	}
+	document.ID = pathID
+	if err := h.engine.Index(request.Context(), document); err != nil {
+		h.writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) deleteDocument(w http.ResponseWriter, request *http.Request) {
+	if err := h.engine.Delete(request.Context(), request.PathValue("id")); err != nil {
+		h.writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) search(w http.ResponseWriter, request *http.Request) {
+	query := request.URL.Query().Get("q")
+	limit := 0
+	if value := request.URL.Query().Get("limit"); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "limit must be an integer"})
+			return
+		}
+		limit = parsed
+	}
+	hits, err := h.engine.Search(request.Context(), query, limit)
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, searchResponse{Hits: hits})
+}
+
+func decodeDocument(w http.ResponseWriter, request *http.Request, destination *index.Document) error {
+	request.Body = http.MaxBytesReader(w, request.Body, maxRequestBody)
+	decoder := json.NewDecoder(request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(destination); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("multiple JSON values")
+		}
+		return err
+	}
+	return nil
+}
+
+func (h *Handler) writeError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	message := "internal server error"
+	switch {
+	case errors.Is(err, index.ErrInvalidDocument), errors.Is(err, index.ErrInvalidQuery):
+		status = http.StatusBadRequest
+		message = err.Error()
+	case errors.Is(err, index.ErrDocumentNotFound):
+		status = http.StatusNotFound
+		message = "document not found"
+	case errors.Is(err, context.DeadlineExceeded):
+		status = http.StatusRequestTimeout
+		message = "request deadline exceeded"
+	case errors.Is(err, context.Canceled):
+		status = http.StatusRequestTimeout
+		message = "request canceled"
+	}
+	if status == http.StatusInternalServerError {
+		h.logger.Error("request failed", "error", err)
+	}
+	writeJSON(w, status, errorResponse{Error: message})
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	if status == http.StatusNoContent {
+		return
+	}
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		slog.Error("encode HTTP response", "error", err)
+	}
+}
+
+func IsRequestTooLarge(err error) bool {
+	var maxBytesError *http.MaxBytesError
+	return errors.As(err, &maxBytesError)
+}

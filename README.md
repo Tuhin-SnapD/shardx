@@ -2,7 +2,7 @@
 
 **ShardX is a distributed search engine built to make its reliability guarantees, failure behavior, and performance measurable.** It is designed around Go services, shard-local inverted indexes, and explicit coordination and replication protocols.
 
-> **Project status: design stage.** This repository does not yet contain an executable service. The architecture and operational behavior below describe the intended system; they are not claims that these features are implemented or production-ready today. There are no benchmark results yet.
+> **Project status: Phase 1 implementation.** A single-node service with Pebble persistence, document CRUD, tokenization, and BM25 search is present. Unit and HTTP integration tests pass, and `go vet ./...` is clean on Go 1.25.3. The race detector could not run because cgo and a C compiler are unavailable in this environment. Distributed replication, etcd coordination, caching, and production deployment remain planned work. No benchmark results are claimed.
 
 ## Goals
 
@@ -105,6 +105,39 @@ The following behaviors are design targets and will become supported guarantees 
 
 The replication protocol is primary-led and sequence-numbered. etcd is the coordination layer; it is not a substitute for the shard write protocol. The implementation must persist applied terms and reject stale leaders on the data path.
 
+## Local quickstart
+
+Requirements: Go 1.25.3 or newer. The first run downloads the pinned Go modules and creates the local Pebble database under `./data/shard-0`.
+
+```sh
+go run ./cmd/shardx -data-dir ./data/shard-0 -listen-addr :8080
+```
+
+In another terminal, add a document and search it:
+
+```sh
+curl -X PUT http://localhost:8080/v1/documents/doc-1 \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Distributed search","content":"ShardX indexes and retrieves documents."}'
+
+curl 'http://localhost:8080/v1/search?q=distributed&limit=10'
+curl http://localhost:8080/healthz
+```
+
+The service binds to all local interfaces on port 8080 by default. Set `-listen-addr 127.0.0.1:8080` to restrict it to loopback. The current service does not include authentication or TLS.
+
+## HTTP API
+
+| Method and path | Behavior | Success |
+|---|---|---|
+| `PUT /v1/documents/{id}` | Create or replace a document. Body fields: `title`, `content`, and optional matching `id`. | `204 No Content` |
+| `GET /v1/documents/{id}` | Return one indexed document. | `200 OK` |
+| `DELETE /v1/documents/{id}` | Delete a document and its postings. | `204 No Content` |
+| `GET /v1/search?q={query}&limit={n}` | Return up to 100 matching documents ranked with BM25. A missing or zero limit defaults to 10. | `200 OK` |
+| `GET /healthz` | Return process health and local index document, token, and generation counts. | `200 OK` |
+
+Search currently matches any query term. Tokenization lowercases Unicode letters and numbers and splits on punctuation; it does not stem terms or remove stop words. BM25 uses local index statistics, which is appropriate for this single-node phase. Distributed global statistics will be designed and tested with shard fan-out.
+
 ## API direction
 
 The external API is planned to support document indexing, document retrieval, search, and cluster health. Inter-node gRPC methods will cover primary writes, replica application, shard search, and shard status. The protobuf contract, HTTP routes, error codes, idempotency behavior, and compatibility policy will be published with the first working service; no API is available yet.
@@ -131,7 +164,7 @@ Benchmarks will report p50, p95, and p99 latency, throughput, indexing rate, CPU
 
 | Phase | Deliverable | Status |
 |---|---|---|
-| 1 | Single-node indexing, Pebble persistence, tokenization, BM25, and search | Planned |
+| 1 | Single-node indexing, Pebble persistence, tokenization, BM25, and search | Implemented; tests and vet pass |
 | 2 | Shard routing, gRPC contracts, parallel distributed search, and result merge | Planned |
 | 3 | Primary/replica writes, acknowledgement rules, sequence tracking, and recovery | Planned |
 | 4 | etcd membership, leases, shard terms, fencing, and failover | Planned |
@@ -141,7 +174,7 @@ Benchmarks will report p50, p95, and p99 latency, throughput, indexing rate, CPU
 
 ## Repository status
 
-The current repository contains the project overview and design plan only. There is no supported build, run, or deployment command yet. Setup instructions will be added when the first runnable phase lands, and each later phase will update the status table and document its actual guarantees and limitations.
+Phase 1 source and focused unit/integration tests are present. `go test ./...` and `go vet ./...` pass with Go 1.25.3. Run `go test -race ./...` on a host with cgo enabled and a C compiler to check for data races. Docker Compose, distributed operation, authentication, TLS, and production deployment are not implemented yet.
 
 ## Engineering principles
 
