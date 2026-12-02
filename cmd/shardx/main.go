@@ -4,48 +4,67 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/Tuhin-SnapD/shardx/internal/cluster"
 	"github.com/Tuhin-SnapD/shardx/internal/httpapi"
-	"github.com/Tuhin-SnapD/shardx/internal/index"
-	"github.com/Tuhin-SnapD/shardx/internal/storage"
+	"github.com/Tuhin-SnapD/shardx/internal/transport/grpcclient"
 )
 
 func main() {
-	dataDir := flag.String("data-dir", "./data/shard-0", "directory for the local Pebble index")
-	listenAddr := flag.String("listen-addr", ":8080", "HTTP listen address")
+	listenAddr := flag.String("listen-addr", "127.0.0.1:8080", "HTTP listen address")
+	shardAddresses := flag.String("shard-addrs", "", "comma-separated shard gRPC addresses in shard ID order")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(*dataDir, *listenAddr, logger); err != nil {
-		logger.Error("ShardX stopped", "error", err)
+	if err := run(*listenAddr, *shardAddresses, logger); err != nil {
+		logger.Error("ShardX coordinator stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(dataDir, listenAddr string, logger *slog.Logger) error {
-	store, err := storage.OpenPebble(dataDir)
+func run(listenAddr, shardAddresses string, logger *slog.Logger) error {
+	addresses := strings.Split(shardAddresses, ",")
+	if strings.TrimSpace(shardAddresses) == "" {
+		return fmt.Errorf("-shard-addrs is required; start shard nodes and list their gRPC addresses in shard ID order")
+	}
+	shards := make([]cluster.Shard, 0, len(addresses))
+	for i, address := range addresses {
+		address = strings.TrimSpace(address)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		client, err := grpcclient.Dial(ctx, address, uint32(i))
+		cancel()
+		if err != nil {
+			for _, shard := range shards {
+				_ = shard.Client.Close()
+			}
+			return fmt.Errorf("connect shard %d: %w", i, err)
+		}
+		shards = append(shards, cluster.Shard{ID: uint32(i), Client: client})
+	}
+	coordinator, err := cluster.NewCoordinator(shards)
 	if err != nil {
+		for _, shard := range shards {
+			_ = shard.Client.Close()
+		}
 		return err
 	}
 	defer func() {
-		if err := store.Close(); err != nil {
-			logger.Error("close index storage", "error", err)
+		if err := coordinator.Close(); err != nil {
+			logger.Error("close shard connections", "error", err)
 		}
 	}()
 
-	engine, err := index.New(store)
-	if err != nil {
-		return err
-	}
 	server := &http.Server{
 		Addr:              listenAddr,
-		Handler:           httpapi.New(engine, logger),
+		Handler:           httpapi.New(coordinator, logger),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -54,10 +73,9 @@ func run(dataDir, listenAddr string, logger *slog.Logger) error {
 	}
 	shutdownContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
 	serverErrors := make(chan error, 1)
 	go func() {
-		logger.Info("ShardX listening", "address", listenAddr, "data_dir", dataDir)
+		logger.Info("ShardX coordinator listening", "address", listenAddr, "shards", len(shards))
 		serverErrors <- server.ListenAndServe()
 	}()
 	select {
@@ -78,6 +96,6 @@ func run(dataDir, listenAddr string, logger *slog.Logger) error {
 	if err := <-serverErrors; !errors.Is(err, http.ErrServerClosed) && err != nil {
 		return err
 	}
-	logger.Info("ShardX shut down cleanly")
+	logger.Info("ShardX coordinator shut down cleanly")
 	return nil
 }

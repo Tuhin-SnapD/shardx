@@ -146,6 +146,24 @@ func TestIndexRejectsInvalidInputAndHonorsCancellation(t *testing.T) {
 	}
 }
 
+func TestSearchWithStatsRejectsStaleGeneration(t *testing.T) {
+	engine, _ := openTestEngine(t)
+	ctx := context.Background()
+	if err := engine.Index(ctx, Document{ID: "one", Content: "distributed search"}); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := engine.SearchStats(ctx, "distributed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Index(ctx, Document{ID: "two", Content: "distributed retrieval"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.SearchWithStats(ctx, "distributed", 10, stats, stats.Generation); !errors.Is(err, ErrStaleSnapshot) {
+		t.Fatalf("SearchWithStats() error = %v, want ErrStaleSnapshot", err)
+	}
+}
+
 func TestConcurrentIndexAndSearch(t *testing.T) {
 	engine, _ := openTestEngine(t)
 	ctx := context.Background()

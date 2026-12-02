@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package shardx.v1;
+
+option go_package = "github.com/Tuhin-SnapD/shardx/api/gen/shardx/v1;shardv1";
+
+service ShardService {
+  rpc GetNodeInfo(Empty) returns (NodeInfo);
+  rpc IndexDocument(IndexDocumentRequest) returns (IndexDocumentResponse);
+  rpc DeleteDocument(DeleteDocumentRequest) returns (Empty);
+  rpc GetDocument(GetDocumentRequest) returns (Document);
+  rpc GetStats(Empty) returns (ShardStats);
+  rpc GetSearchStats(SearchStatsRequest) returns (SearchStatsResponse);
+  rpc SearchShard(SearchShardRequest) returns (SearchShardResponse);
+}
+
+message Empty {}
+
+message NodeInfo {
+  uint32 shard_id = 1;
+}
+
+message Document {
+  string id = 1;
+  string title = 2;
+  string content = 3;
+}
+
+message IndexDocumentRequest {
+  Document document = 1;
+}
+
+message IndexDocumentResponse {
+  uint64 generation = 1;
+}
+
+message DeleteDocumentRequest {
+  string document_id = 1;
+}
+
+message GetDocumentRequest {
+  string document_id = 1;
+}
+
+message ShardStats {
+  uint32 shard_id = 1;
+  uint64 documents = 2;
+  uint64 terms = 3;
+  uint64 generation = 4;
+}
+
+message SearchStatsRequest {
+  string query = 1;
+}
+
+message TermDocumentFrequency {
+  string term = 1;
+  uint64 documents = 2;
+}
+
+message SearchStatsResponse {
+  uint32 shard_id = 1;
+  uint64 documents = 2;
+  uint64 terms = 3;
+  uint64 generation = 4;
+  repeated TermDocumentFrequency document_frequencies = 5;
+}
+
+message SearchCorpusStats {
+  uint64 documents = 1;
+  uint64 terms = 2;
+  map<string, uint64> document_frequencies = 3;
+}
+
+message SearchShardRequest {
+  string query = 1;
+  uint32 limit = 2;
+  uint64 expected_generation = 3;
+  SearchCorpusStats corpus = 4;
+}
+
+message SearchHit {
+  Document document = 1;
+  double score = 2;
+}
+
+message SearchShardResponse {
+  uint32 shard_id = 1;
+  uint64 generation = 2;
+  repeated SearchHit hits = 3;
+}

@@ -9,14 +9,23 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Tuhin-SnapD/shardx/internal/cluster"
 	"github.com/Tuhin-SnapD/shardx/internal/index"
 )
 
 const maxRequestBody = 1<<20 + 512
 
 type Handler struct {
-	engine *index.Engine
-	logger *slog.Logger
+	backend Backend
+	logger  *slog.Logger
+}
+
+type Backend interface {
+	Index(context.Context, index.Document) error
+	GetDocument(context.Context, string) (index.Document, error)
+	Delete(context.Context, string) error
+	Search(context.Context, string, int) ([]index.SearchHit, error)
+	GetStats(context.Context) (index.Stats, error)
 }
 
 type searchResponse struct {
@@ -32,11 +41,11 @@ type errorResponse struct {
 	Error string `json:"error"`
 }
 
-func New(engine *index.Engine, logger *slog.Logger) http.Handler {
+func New(backend Backend, logger *slog.Logger) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	handler := &Handler{engine: engine, logger: logger}
+	handler := &Handler{backend: backend, logger: logger}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handler.health)
 	mux.HandleFunc("GET /v1/documents/{id}", handler.getDocument)
@@ -46,12 +55,17 @@ func New(engine *index.Engine, logger *slog.Logger) http.Handler {
 	return mux
 }
 
-func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, healthResponse{Status: "ok", Stats: h.engine.Stats()})
+func (h *Handler) health(w http.ResponseWriter, request *http.Request) {
+	stats, err := h.backend.GetStats(request.Context())
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, healthResponse{Status: "ok", Stats: stats})
 }
 
 func (h *Handler) getDocument(w http.ResponseWriter, request *http.Request) {
-	document, err := h.engine.GetDocument(request.Context(), request.PathValue("id"))
+	document, err := h.backend.GetDocument(request.Context(), request.PathValue("id"))
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -77,7 +91,7 @@ func (h *Handler) putDocument(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	document.ID = pathID
-	if err := h.engine.Index(request.Context(), document); err != nil {
+	if err := h.backend.Index(request.Context(), document); err != nil {
 		h.writeError(w, err)
 		return
 	}
@@ -85,7 +99,7 @@ func (h *Handler) putDocument(w http.ResponseWriter, request *http.Request) {
 }
 
 func (h *Handler) deleteDocument(w http.ResponseWriter, request *http.Request) {
-	if err := h.engine.Delete(request.Context(), request.PathValue("id")); err != nil {
+	if err := h.backend.Delete(request.Context(), request.PathValue("id")); err != nil {
 		h.writeError(w, err)
 		return
 	}
@@ -103,7 +117,7 @@ func (h *Handler) search(w http.ResponseWriter, request *http.Request) {
 		}
 		limit = parsed
 	}
-	hits, err := h.engine.Search(request.Context(), query, limit)
+	hits, err := h.backend.Search(request.Context(), query, limit)
 	if err != nil {
 		h.writeError(w, err)
 		return
@@ -138,6 +152,9 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, index.ErrDocumentNotFound):
 		status = http.StatusNotFound
 		message = "document not found"
+	case errors.Is(err, cluster.ErrShardUnavailable):
+		status = http.StatusServiceUnavailable
+		message = "one or more search shards are unavailable"
 	case errors.Is(err, context.DeadlineExceeded):
 		status = http.StatusRequestTimeout
 		message = "request deadline exceeded"

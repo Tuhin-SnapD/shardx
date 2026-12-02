@@ -2,7 +2,7 @@
 
 **ShardX is a distributed search engine built to make its reliability guarantees, failure behavior, and performance measurable.** It is designed around Go services, shard-local inverted indexes, and explicit coordination and replication protocols.
 
-> **Project status: Phase 1 implementation.** A single-node service with Pebble persistence, document CRUD, tokenization, and BM25 search is present. Unit and HTTP integration tests pass, and `go vet ./...` is clean on Go 1.25.3. The race detector could not run because cgo and a C compiler are unavailable in this environment. Distributed replication, etcd coordination, caching, and production deployment remain planned work. No benchmark results are claimed.
+> **Project status: Phase 2 implementation.** ShardX has a Go HTTP coordinator, gRPC shard nodes, fixed-count document routing, persistent shard-local indexes, and distributed BM25 search. Replication, etcd failover, caching, TLS, and production deployment are not implemented. No benchmark results are claimed.
 
 ## Goals
 
@@ -17,37 +17,31 @@ ShardX is a portfolio and engineering project. Its design aims to reflect produc
 
 ## Architecture
 
-ShardX separates client request handling from shard-local indexing and search. The coordinator owns routing and result aggregation; shard nodes own document data and indexing state; etcd coordinates cluster metadata and leadership. Redis is an optional query cache, and telemetry components observe the services without participating in request correctness.
+The current cluster uses a statically configured coordinator and one primary node per logical shard. The coordinator owns document routing and distributed result merging; each node owns a Pebble index. etcd, Redis, and telemetry services remain planned components.
 
 ```mermaid
 flowchart LR
     C[Clients] --> G[Coordinator / HTTP API]
     G --> Q[Query fan-out and merge]
-    G --> R[(Redis query cache)]
     Q --> S1[Shard node]
     Q --> S2[Shard node]
-    S1 --> P1[(Pebble primary data)]
-    S2 --> P2[(Pebble replica data)]
-    S1 <--> S2
-    G --> E[(etcd membership and shard metadata)]
-    S1 --> E
-    S2 --> E
-    G --> M[Prometheus metrics]
-    S1 --> M
-    S2 --> M
-    M --> D[Grafana dashboards]
+    S1 --> P1[(Pebble shard 0)]
+    S2 --> P2[(Pebble shard 1)]
 ```
 
 ### Components
 
 | Component | Responsibility | Planned technology |
 |---|---|---|
-| Coordinator | Client API, document routing, parallel query fan-out, result merge, partial-result policy | Go, HTTP, gRPC client |
-| Shard node | Tokenization, inverted index, BM25 scoring, local persistence, replica application | Go, Pebble, gRPC, Protocol Buffers |
-| Cluster coordination | Membership, shard assignments, leases, leadership terms, failover coordination | etcd |
-| Query cache | Cache frequent searches with index-generation-aware keys | Redis |
-| Telemetry | Metrics, dashboards, structured logs, and tracing hooks | Prometheus, Grafana |
-| Local environment | Reproducible multi-service development cluster | Docker Compose |
+| Component | Responsibility | Status |
+|---|---|---|
+| Coordinator | HTTP API, FNV-1a document routing, parallel query fan-out, corpus-stat aggregation, result merge | Implemented |
+| Shard node | Tokenization, inverted index, BM25 scoring, Pebble persistence, gRPC/Protobuf service | Implemented |
+| Cluster coordination | Membership, shard assignments, leases, leader terms, and failover | Planned with etcd |
+| Replication | Replica writes, quorum acknowledgement, lag tracking, recovery | Planned |
+| Query cache | Generation-aware query caching | Planned with Redis |
+| Telemetry | Prometheus metrics, Grafana dashboards, tracing | Planned |
+| Local environment | Multi-process dev setup | Manual commands below; Compose planned |
 
 ### Component interactions
 
@@ -55,76 +49,92 @@ flowchart LR
 sequenceDiagram
     participant Client
     participant Coordinator
-    participant Primary as Shard primary
-    participant Replica as Shard replica
-    participant etcd
+    participant Shard0 as Shard 0
+    participant Shard1 as Shard 1
 
     Client->>Coordinator: Index document
-    Coordinator->>etcd: Resolve shard and current term
-    Coordinator->>Primary: Index(document, term, operation ID)
-    Primary->>Replica: Replicate(sequence, document, term)
-    Replica-->>Primary: Durable apply acknowledgement
-    Primary-->>Coordinator: Applied sequence and replication status
+    Coordinator->>Coordinator: FNV-1a ID to shard mapping
+    Coordinator->>Shard0: gRPC IndexDocument (selected by hash; example)
+    Shard0-->>Coordinator: Local Pebble write complete
     Coordinator-->>Client: Index result
 
     Client->>Coordinator: Search query
-    Coordinator->>etcd: Resolve shard map and statistics generation
-    par Search shard A
-        Coordinator->>Primary: Search(query, statistics generation)
-        Primary-->>Coordinator: Partial ranked hits
+    par Collect corpus statistics
+        Coordinator->>Shard0: GetSearchStats(query)
+        Shard0-->>Coordinator: N, total length, term DF, generation
     and Search shard B
-        Coordinator->>Replica: Search(query, statistics generation)
-        Replica-->>Coordinator: Partial ranked hits
+        Coordinator->>Shard1: GetSearchStats(query)
+        Shard1-->>Coordinator: N, total length, term DF, generation
     end
-    Coordinator->>Coordinator: Merge and rank shard results
-    Coordinator-->>Client: Results and completeness status
+    Coordinator->>Coordinator: Combine global BM25 statistics
+    par Score shard results
+        Coordinator->>Shard0: SearchShard(global statistics, expected generation)
+        Shard0-->>Coordinator: Locally ranked top hits
+    and Score shard results
+        Coordinator->>Shard1: SearchShard(global statistics, expected generation)
+        Shard1-->>Coordinator: Locally ranked top hits
+    end
+    Coordinator->>Coordinator: Merge global top results
+    Coordinator-->>Client: Results
 ```
 
 ## Data and query flow
 
-1. The coordinator validates a document request and maps its stable document ID to a logical shard using a deterministic hash.
-2. The shard primary tokenizes and normalizes the document, updates its inverted index, and assigns an ordered sequence number.
-3. The primary forwards the operation to its configured replicas. The proposed distributed write acknowledgement requires durable application by the primary and at least one replica.
-4. Search requests are dispatched concurrently to the shards. Each shard returns scored hits and its applied sequence number; the coordinator merges the candidates and reports partial results according to the configured policy.
-5. BM25 ranking across shards requires shared corpus statistics. The design uses versioned statistics snapshots so scores from different shards can be compared consistently.
+1. The coordinator maps a document ID to `hash/fnv` FNV-1a modulo the configured shard count.
+2. The selected shard tokenizes the document and atomically persists its document, postings, and local statistics in Pebble.
+3. Search first collects each shard's document count, token count, term document frequencies, and local generation.
+4. The coordinator combines those values into global BM25 inputs, then fans the query and snapshot generations out to all shards concurrently.
+5. Each shard verifies its generation, scores local documents with global BM25 statistics, and returns its local top K. The coordinator merges and trims the combined results.
 
-The initial design keeps the logical shard count fixed after cluster creation. Online resharding is out of scope until routing, replication, and recovery have reliable tests.
+Shard IDs must be contiguous from zero and match the order of `-shard-addrs`. The shard count is fixed for the lifetime of the data directories; changing it remaps IDs and requires an explicit migration, which is not implemented.
 
 ## Reliability model
 
-The following behaviors are design targets and will become supported guarantees only after implementation and fault-injection tests.
+Phase 2 behavior and limits:
 
 | Event | Intended behavior |
 |---|---|
-| A shard is unavailable during search | Return available results with an explicit partial-results signal, or fail according to the selected request policy. Never silently present an incomplete response as complete. |
-| A primary fails | Coordinate promotion of an eligible replica using etcd metadata and a newer shard term. Reject writes from stale terms. |
-| A replica is unavailable during indexing | Do not claim the configured replicated durability level. Return an explicit error or degraded status based on the configured write policy. |
-| A node rejoins | Recover from a consistent snapshot and replay missing sequence numbers before the replica is eligible for promotion. |
-| A query result is cached | Include the relevant index/statistics generation in the cache key so updates cannot leave old results valid indefinitely. |
-| A network partition occurs | Preserve fencing and acknowledgement rules; expose unavailable or degraded operations rather than weakening guarantees silently. |
+| A shard is unavailable during search | Fail the search with HTTP `503`; global BM25 requires statistics from every shard. No partial response is returned. |
+| A primary fails | The static shard has no replica or automatic promotion; writes and searches that need it fail. |
+| A write is acknowledged | The selected node's local Pebble write is synced. There is no cross-node replication guarantee yet. |
+| A shard changes between the statistics and scoring requests | Its generation check rejects the stale snapshot; the coordinator retries the search up to three times. |
+| A node rejoins | It resumes from its local Pebble directory. There is no remote replica recovery. |
+| A network partition occurs | Requests fail when their shard RPC deadline expires; there is no consensus or fencing yet. |
 
-The replication protocol is primary-led and sequence-numbered. etcd is the coordination layer; it is not a substitute for the shard write protocol. The implementation must persist applied terms and reject stale leaders on the data path.
+Inter-node gRPC currently uses insecure transport for loopback development. Do not expose shard ports to untrusted networks; TLS and authentication are future work.
 
 ## Local quickstart
 
-Requirements: Go 1.25.3 or newer. The first run downloads the pinned Go modules and creates the local Pebble database under `./data/shard-0`.
+Requirements: Go 1.25.3 or newer. Start each process in a separate terminal from the repository root.
 
-```sh
-go run ./cmd/shardx -data-dir ./data/shard-0 -listen-addr :8080
+Shard 0:
+
+```powershell
+go run .\cmd\shardnode -shard-id 0 -grpc-listen-addr 127.0.0.1:9091 -data-dir .\data\shard-0
 ```
 
-In another terminal, add a document and search it:
+Shard 1:
 
-```sh
-curl -X PUT http://localhost:8080/v1/documents/doc-1 \
-  -H 'Content-Type: application/json' \
-  -d '{"title":"Distributed search","content":"ShardX indexes and retrieves documents."}'
-
-curl 'http://localhost:8080/v1/search?q=distributed&limit=10'
-curl http://localhost:8080/healthz
+```powershell
+go run .\cmd\shardnode -shard-id 1 -grpc-listen-addr 127.0.0.1:9092 -data-dir .\data\shard-1
 ```
 
-The service binds to all local interfaces on port 8080 by default. Set `-listen-addr 127.0.0.1:8080` to restrict it to loopback. The current service does not include authentication or TLS.
+Coordinator:
+
+```powershell
+go run .\cmd\shardx -listen-addr 127.0.0.1:8080 -shard-addrs '127.0.0.1:9091,127.0.0.1:9092'
+```
+
+In another PowerShell window, index, search, and inspect cluster-wide counts:
+
+```powershell
+$body = @{ title = 'Distributed search'; content = 'ShardX searches documents across shards with BM25.' } | ConvertTo-Json -Compress
+Invoke-RestMethod -Method Put -Uri 'http://127.0.0.1:8080/v1/documents/doc-1' -ContentType 'application/json' -Body $body
+Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/search?q=distributed&limit=10'
+Invoke-RestMethod -Uri 'http://127.0.0.1:8080/healthz'
+```
+
+The defaults bind to loopback. Use a distinct data directory for every shard ID. The coordinator checks each endpoint's shard ID at startup.
 
 ## HTTP API
 
@@ -134,13 +144,9 @@ The service binds to all local interfaces on port 8080 by default. Set `-listen-
 | `GET /v1/documents/{id}` | Return one indexed document. | `200 OK` |
 | `DELETE /v1/documents/{id}` | Delete a document and its postings. | `204 No Content` |
 | `GET /v1/search?q={query}&limit={n}` | Return up to 100 matching documents ranked with BM25. A missing or zero limit defaults to 10. | `200 OK` |
-| `GET /healthz` | Return process health and local index document, token, and generation counts. | `200 OK` |
+| `GET /healthz` | Return coordinator health and summed shard document, token, and generation counts. | `200 OK` |
 
-Search currently matches any query term. Tokenization lowercases Unicode letters and numbers and splits on punctuation; it does not stem terms or remove stop words. BM25 uses local index statistics, which is appropriate for this single-node phase. Distributed global statistics will be designed and tested with shard fan-out.
-
-## API direction
-
-The external API is planned to support document indexing, document retrieval, search, and cluster health. Inter-node gRPC methods will cover primary writes, replica application, shard search, and shard status. The protobuf contract, HTTP routes, error codes, idempotency behavior, and compatibility policy will be published with the first working service; no API is available yet.
+Search matches any query term. Tokenization lowercases Unicode letters and numbers and splits on punctuation; it does not stem terms or remove stop words. Global BM25 statistics are collected for each request and are not cached.
 
 ## Technology choices
 
@@ -152,7 +158,7 @@ The external API is planned to support document indexing, document retrieval, se
 - **Prometheus and Grafana** for metrics and dashboards.
 - **Docker Compose** for local cluster orchestration.
 
-Dependencies will be added as implementation needs them. Storage and coordination will sit behind interfaces to keep core indexing and query behavior testable in isolation.
+Storage and shard transport are behind interfaces so routing and query behavior can be tested independently of the network.
 
 ## Observability and performance
 
@@ -164,8 +170,8 @@ Benchmarks will report p50, p95, and p99 latency, throughput, indexing rate, CPU
 
 | Phase | Deliverable | Status |
 |---|---|---|
-| 1 | Single-node indexing, Pebble persistence, tokenization, BM25, and search | Implemented; tests and vet pass |
-| 2 | Shard routing, gRPC contracts, parallel distributed search, and result merge | Planned |
+| 1 | Single-node indexing, Pebble persistence, tokenization, BM25, and search | Implemented |
+| 2 | Shard routing, gRPC contracts, parallel distributed search, and global BM25 merge | Implemented in source |
 | 3 | Primary/replica writes, acknowledgement rules, sequence tracking, and recovery | Planned |
 | 4 | etcd membership, leases, shard terms, fencing, and failover | Planned |
 | 5 | Redis caching, Prometheus metrics, structured logs, and Grafana dashboards | Planned |
@@ -174,7 +180,7 @@ Benchmarks will report p50, p95, and p99 latency, throughput, indexing rate, CPU
 
 ## Repository status
 
-Phase 1 source and focused unit/integration tests are present. `go test ./...` and `go vet ./...` pass with Go 1.25.3. Run `go test -race ./...` on a host with cgo enabled and a C compiler to check for data races. Docker Compose, distributed operation, authentication, TLS, and production deployment are not implemented yet.
+Phase 1 and Phase 2 source, unit tests, gRPC tests, and a multi-node HTTP integration test are present. Use `go test ./...` and `go vet ./...` with Go 1.25.3 or newer. Docker Compose, replication, etcd failover, caching, TLS, and production deployment remain planned.
 
 ## Engineering principles
 

@@ -32,6 +32,7 @@ var (
 	ErrDocumentNotFound = errors.New("index: document not found")
 	ErrInvalidDocument  = errors.New("index: invalid document")
 	ErrInvalidQuery     = errors.New("index: invalid query")
+	ErrStaleSnapshot    = errors.New("index: search statistics snapshot is stale")
 )
 
 type Document struct {
@@ -49,6 +50,15 @@ type Stats struct {
 	Documents  uint64 `json:"documents"`
 	Terms      uint64 `json:"terms"`
 	Generation uint64 `json:"generation"`
+}
+
+// SearchCorpusStats contains the corpus-wide BM25 inputs and the local
+// generation at which this shard measured its document frequencies.
+type SearchCorpusStats struct {
+	Documents           uint64            `json:"documents"`
+	Terms               uint64            `json:"terms"`
+	Generation          uint64            `json:"generation"`
+	DocumentFrequencies map[string]uint64 `json:"document_frequencies"`
 }
 
 type storedDocument struct {
@@ -116,6 +126,13 @@ func (e *Engine) Stats() Stats {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.stats
+}
+
+func (e *Engine) GetStats(ctx context.Context) (Stats, error) {
+	if err := ctx.Err(); err != nil {
+		return Stats{}, err
+	}
+	return e.Stats(), nil
 }
 
 func (e *Engine) GetDocument(ctx context.Context, id string) (Document, error) {
@@ -240,18 +257,71 @@ func (e *Engine) Delete(ctx context.Context, id string) error {
 }
 
 func (e *Engine) Search(ctx context.Context, query string, limit int) ([]SearchHit, error) {
-	if len(query) > maxQueryBytes {
-		return nil, fmt.Errorf("%w: query exceeds %d bytes", ErrInvalidQuery, maxQueryBytes)
+	terms, limit, err := prepareSearch(query, limit)
+	if err != nil {
+		return nil, err
 	}
-	terms := tokenize(query)
-	if len(terms) > maxQueryTerms {
-		return nil, fmt.Errorf("%w: query contains more than %d tokens", ErrInvalidQuery, maxQueryTerms)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if limit < 0 || limit > maxLimit {
-		return nil, fmt.Errorf("%w: limit must be between 0 and %d", ErrInvalidQuery, maxLimit)
+	if len(terms) == 0 {
+		return []SearchHit{}, nil
 	}
-	if limit == 0 {
-		limit = defaultLimit
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	stats, err := e.searchStatsLocked(ctx, terms)
+	if err != nil {
+		return nil, err
+	}
+	return e.searchWithStatsLocked(ctx, terms, limit, stats, stats.Generation)
+}
+
+func (e *Engine) SearchStats(ctx context.Context, query string) (SearchCorpusStats, error) {
+	terms, _, err := prepareSearch(query, 0)
+	if err != nil {
+		return SearchCorpusStats{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return SearchCorpusStats{}, err
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.searchStatsLocked(ctx, terms)
+}
+
+func (e *Engine) searchStatsLocked(ctx context.Context, terms []string) (SearchCorpusStats, error) {
+	stats := SearchCorpusStats{
+		Documents:           e.stats.Documents,
+		Terms:               e.stats.Terms,
+		Generation:          e.stats.Generation,
+		DocumentFrequencies: make(map[string]uint64, len(terms)),
+	}
+	for _, term := range terms {
+		if err := ctx.Err(); err != nil {
+			return SearchCorpusStats{}, err
+		}
+		frequency := uint64(0)
+		if err := e.store.ScanPrefix(postingPrefix(term), func(_, _ []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			frequency++
+			return nil
+		}); err != nil {
+			return SearchCorpusStats{}, fmt.Errorf("index: count term postings: %w", err)
+		}
+		if frequency > e.stats.Documents {
+			return SearchCorpusStats{}, fmt.Errorf("index: term %q appears in more documents than the index contains", term)
+		}
+		stats.DocumentFrequencies[term] = frequency
+	}
+	return stats, nil
+}
+
+func (e *Engine) SearchWithStats(ctx context.Context, query string, limit int, corpus SearchCorpusStats, expectedGeneration uint64) ([]SearchHit, error) {
+	terms, limit, err := prepareSearch(query, limit)
+	if err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -262,20 +332,30 @@ func (e *Engine) Search(ctx context.Context, query string, limit int) ([]SearchH
 
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if e.stats.Documents == 0 {
+	return e.searchWithStatsLocked(ctx, terms, limit, corpus, expectedGeneration)
+}
+
+func (e *Engine) searchWithStatsLocked(ctx context.Context, terms []string, limit int, corpus SearchCorpusStats, expectedGeneration uint64) ([]SearchHit, error) {
+	if e.stats.Generation != expectedGeneration {
+		return nil, ErrStaleSnapshot
+	}
+	if corpus.Documents == 0 || corpus.Terms == 0 {
 		return []SearchHit{}, nil
 	}
-	averageLength := float64(e.stats.Terms) / float64(e.stats.Documents)
-	if averageLength == 0 {
-		return []SearchHit{}, nil
-	}
+	averageLength := float64(corpus.Terms) / float64(corpus.Documents)
 	candidates := make(map[string]*scoredDocument)
 	for _, term := range terms {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		documentFrequency := corpus.DocumentFrequencies[term]
+		if documentFrequency == 0 {
+			continue
+		}
+		if documentFrequency > corpus.Documents {
+			return nil, fmt.Errorf("index: global frequency for %q exceeds corpus size", term)
+		}
 		prefix := postingPrefix(term)
-		documentFrequency := uint64(0)
 		postings := make([]posting, 0)
 		err := e.store.ScanPrefix(prefix, func(key, value []byte) error {
 			if err := ctx.Err(); err != nil {
@@ -289,20 +369,13 @@ func (e *Engine) Search(ctx context.Context, query string, limit int) ([]SearchH
 			if err != nil {
 				return err
 			}
-			documentFrequency++
 			postings = append(postings, posting{id: documentID, frequency: frequency, length: documentLength})
 			return nil
 		})
 		if err != nil {
 			return nil, fmt.Errorf("index: scan postings: %w", err)
 		}
-		if documentFrequency == 0 {
-			continue
-		}
-		if documentFrequency > e.stats.Documents {
-			return nil, fmt.Errorf("index: term %q appears in more documents than the index contains", term)
-		}
-		inverseDocumentFrequency := math.Log(1 + (float64(e.stats.Documents-documentFrequency)+0.5)/(float64(documentFrequency)+0.5))
+		inverseDocumentFrequency := math.Log(1 + (float64(corpus.Documents-documentFrequency)+0.5)/(float64(documentFrequency)+0.5))
 		for _, item := range postings {
 			candidate := candidates[item.id]
 			if candidate == nil {
@@ -340,6 +413,32 @@ func (e *Engine) Search(ctx context.Context, query string, limit int) ([]SearchH
 		hits = append(hits, SearchHit{Document: document.Document, Score: result.score})
 	}
 	return hits, nil
+}
+
+func prepareSearch(query string, limit int) ([]string, int, error) {
+	if len(query) > maxQueryBytes {
+		return nil, 0, fmt.Errorf("%w: query exceeds %d bytes", ErrInvalidQuery, maxQueryBytes)
+	}
+	tokens := tokenize(query)
+	if len(tokens) > maxQueryTerms {
+		return nil, 0, fmt.Errorf("%w: query contains more than %d tokens", ErrInvalidQuery, maxQueryTerms)
+	}
+	if limit < 0 || limit > maxLimit {
+		return nil, 0, fmt.Errorf("%w: limit must be between 0 and %d", ErrInvalidQuery, maxLimit)
+	}
+	if limit == 0 {
+		limit = defaultLimit
+	}
+	seen := make(map[string]struct{}, len(tokens))
+	terms := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		if _, exists := seen[token]; exists {
+			continue
+		}
+		seen[token] = struct{}{}
+		terms = append(terms, token)
+	}
+	return terms, limit, nil
 }
 
 type posting struct {
