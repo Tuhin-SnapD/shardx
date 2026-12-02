@@ -11,6 +11,7 @@ import (
 
 	"github.com/Tuhin-SnapD/shardx/internal/cluster"
 	"github.com/Tuhin-SnapD/shardx/internal/index"
+	"github.com/Tuhin-SnapD/shardx/internal/webui"
 )
 
 const maxRequestBody = 1<<20 + 512
@@ -37,6 +38,14 @@ type healthResponse struct {
 	Stats  index.Stats `json:"index"`
 }
 
+type clusterOverview interface {
+	GetShardStats(context.Context) ([]cluster.ShardStats, error)
+}
+
+type clusterResponse struct {
+	Shards []cluster.ShardStats `json:"shards"`
+}
+
 type errorResponse struct {
 	Error string `json:"error"`
 }
@@ -48,11 +57,27 @@ func New(backend Backend, logger *slog.Logger) http.Handler {
 	handler := &Handler{backend: backend, logger: logger}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handler.health)
+	mux.HandleFunc("GET /v1/cluster", handler.cluster)
 	mux.HandleFunc("GET /v1/documents/{id}", handler.getDocument)
 	mux.HandleFunc("PUT /v1/documents/{id}", handler.putDocument)
 	mux.HandleFunc("DELETE /v1/documents/{id}", handler.deleteDocument)
 	mux.HandleFunc("GET /v1/search", handler.search)
+	mux.Handle("GET /", webui.Handler())
 	return mux
+}
+
+func (h *Handler) cluster(w http.ResponseWriter, request *http.Request) {
+	backend, ok := h.backend.(clusterOverview)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, errorResponse{Error: "cluster overview is not available"})
+		return
+	}
+	shards, err := backend.GetShardStats(request.Context())
+	if err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, clusterResponse{Shards: shards})
 }
 
 func (h *Handler) health(w http.ResponseWriter, request *http.Request) {

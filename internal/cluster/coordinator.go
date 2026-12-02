@@ -37,6 +37,11 @@ type Shard struct {
 	Client ShardClient
 }
 
+type ShardStats struct {
+	ID    uint32      `json:"id"`
+	Stats index.Stats `json:"stats"`
+}
+
 type Coordinator struct {
 	shards []Shard
 }
@@ -99,20 +104,32 @@ func (c *Coordinator) GetDocument(ctx context.Context, id string) (index.Documen
 }
 
 func (c *Coordinator) GetStats(ctx context.Context) (index.Stats, error) {
-	shardStats, err := fanOut(ctx, c.shards, func(ctx context.Context, shard Shard) (index.Stats, error) {
-		stats, err := shard.Client.Stats(ctx)
-		return stats, classifyShardError(shard.ID, err)
-	})
+	shardStats, err := c.GetShardStats(ctx)
 	if err != nil {
 		return index.Stats{}, err
 	}
 	var aggregate index.Stats
-	for _, stats := range shardStats {
-		aggregate.Documents += stats.Documents
-		aggregate.Terms += stats.Terms
-		aggregate.Generation += stats.Generation
+	for _, shard := range shardStats {
+		aggregate.Documents += shard.Stats.Documents
+		aggregate.Terms += shard.Stats.Terms
+		aggregate.Generation += shard.Stats.Generation
 	}
 	return aggregate, nil
+}
+
+func (c *Coordinator) GetShardStats(ctx context.Context) ([]ShardStats, error) {
+	localStats, err := fanOut(ctx, c.shards, func(ctx context.Context, shard Shard) (index.Stats, error) {
+		stats, err := shard.Client.Stats(ctx)
+		return stats, classifyShardError(shard.ID, err)
+	})
+	if err != nil {
+		return nil, err
+	}
+	shardStats := make([]ShardStats, len(c.shards))
+	for i, shard := range c.shards {
+		shardStats[i] = ShardStats{ID: shard.ID, Stats: localStats[i]}
+	}
+	return shardStats, nil
 }
 
 func (c *Coordinator) Search(ctx context.Context, query string, limit int) ([]index.SearchHit, error) {

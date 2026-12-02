@@ -31,8 +31,6 @@ flowchart LR
 
 ### Components
 
-| Component | Responsibility | Planned technology |
-|---|---|---|
 | Component | Responsibility | Status |
 |---|---|---|
 | Coordinator | HTTP API, FNV-1a document routing, parallel query fan-out, corpus-stat aggregation, result merge | Implemented |
@@ -136,6 +134,8 @@ Invoke-RestMethod -Uri 'http://127.0.0.1:8080/healthz'
 
 The defaults bind to loopback. Use a distinct data directory for every shard ID. The coordinator checks each endpoint's shard ID at startup.
 
+Open [http://127.0.0.1:8080](http://127.0.0.1:8080) for the ShardX console. It is embedded in the coordinator binary and uses the live HTTP API to show aggregate index statistics, per-shard document counts, distributed BM25 search results, and document indexing and deletion. The console refreshes cluster state every 15 seconds.
+
 ## HTTP API
 
 | Method and path | Behavior | Success |
@@ -144,6 +144,7 @@ The defaults bind to loopback. Use a distinct data directory for every shard ID.
 | `GET /v1/documents/{id}` | Return one indexed document. | `200 OK` |
 | `DELETE /v1/documents/{id}` | Delete a document and its postings. | `204 No Content` |
 | `GET /v1/search?q={query}&limit={n}` | Return up to 100 matching documents ranked with BM25. A missing or zero limit defaults to 10. | `200 OK` |
+| `GET /v1/cluster` | Return configured shard IDs and each shard's local document, term, and generation counts. | `200 OK` |
 | `GET /healthz` | Return coordinator health and summed shard document, token, and generation counts. | `200 OK` |
 
 Search matches any query term. Tokenization lowercases Unicode letters and numbers and splits on punctuation; it does not stem terms or remove stop words. Global BM25 statistics are collected for each request and are not cached.
