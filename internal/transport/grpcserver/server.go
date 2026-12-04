@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 
 	shardv1 "github.com/Tuhin-SnapD/shardx/api/gen/shardx/v1"
 	"github.com/Tuhin-SnapD/shardx/internal/index"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -56,7 +58,11 @@ func (s *service) IndexDocument(ctx context.Context, request *shardv1.IndexDocum
 		return nil, status.Error(codes.InvalidArgument, "document is required")
 	}
 	document := fromProtoDocument(request.GetDocument())
-	if err := s.engine.Index(ctx, document); err != nil {
+	term, err := requestTerm(ctx)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := s.engine.IndexAtTerm(ctx, document, term); err != nil {
 		return nil, toStatusError(err)
 	}
 	return &shardv1.IndexDocumentResponse{Generation: s.engine.Stats().Generation}, nil
@@ -66,10 +72,29 @@ func (s *service) DeleteDocument(ctx context.Context, request *shardv1.DeleteDoc
 	if s.role != "primary" {
 		return nil, status.Error(codes.PermissionDenied, "replica writes must use the replication API")
 	}
-	if err := s.engine.Delete(ctx, request.GetDocumentId()); err != nil {
+	term, err := requestTerm(ctx)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := s.engine.DeleteAtTerm(ctx, request.GetDocumentId(), term); err != nil {
 		return nil, toStatusError(err)
 	}
 	return &shardv1.Empty{}, nil
+}
+
+func requestTerm(ctx context.Context) (uint64, error) {
+	values := metadata.ValueFromIncomingContext(ctx, "x-shardx-term")
+	if len(values) == 0 {
+		return 0, nil
+	}
+	if len(values) != 1 {
+		return 0, fmt.Errorf("coordinator term must be provided once")
+	}
+	term, err := strconv.ParseUint(values[0], 10, 64)
+	if err != nil || term == 0 {
+		return 0, fmt.Errorf("coordinator term must be a positive integer")
+	}
+	return term, nil
 }
 
 func (s *service) GetDocument(ctx context.Context, request *shardv1.GetDocumentRequest) (*shardv1.Document, error) {
@@ -147,6 +172,8 @@ func toStatusError(err error) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 	case errors.Is(err, index.ErrStaleSnapshot):
 		return status.Error(codes.Aborted, err.Error())
+	case errors.Is(err, index.ErrStaleTerm):
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):

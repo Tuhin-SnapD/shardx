@@ -5,6 +5,7 @@ import { FormEvent, useCallback, useEffect, useState } from "react";
 type IndexStats = { documents: number; terms: number; generation: number };
 type Replica = { id: string; address: string; healthy: boolean; sequence: number; lag: number; stats: IndexStats; error?: string };
 type Shard = { id: number; stats: IndexStats; replicas?: Replica[] };
+type Coordination = { mode: string; node_id?: string; state: string; leader_id?: string; term: number; lease_ttl_seconds?: number; members?: { id: string; address?: string }[] };
 type Document = { id: string; title: string; content: string };
 type Hit = { document: Document; score: number };
 type Operation = { label: string; id: string; time: string; kind: "index" | "delete" };
@@ -52,6 +53,7 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
 export default function Dashboard() {
   const [stats, setStats] = useState<IndexStats>(emptyStats);
   const [shards, setShards] = useState<Shard[]>([]);
+  const [coordination, setCoordination] = useState<Coordination>({ mode: "standalone", state: "active", term: 0 });
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
@@ -70,10 +72,11 @@ export default function Dashboard() {
     try {
       const [health, cluster] = await Promise.all([
         api<{ status: string; index: IndexStats }>("/api/health"),
-        api<{ shards: Shard[] }>("/api/cluster"),
+        api<{ shards: Shard[]; coordination?: Coordination }>("/api/cluster"),
       ]);
       setStats(health.index || emptyStats);
       setShards(cluster.shards || []);
+      setCoordination(cluster.coordination || { mode: "standalone", state: "active", term: 0 });
       setConnected(true);
       setError("");
     } catch (reason) {
@@ -218,14 +221,14 @@ export default function Dashboard() {
             </section>
 
             <div className="right-rail">
-              <section className="surface topology-surface" id="topology"><PanelHeader icon="nodes" title="Shard topology" badge="STATIC ROUTING"/><div className="topology-copy">Document IDs route by <code>FNV-1a(id) mod N</code>. Writes sync to replicas; search fans out to primaries.</div><div className="shard-stack">{loading && <div className="quiet-state">Discovering configured shards…</div>}{!loading && !shards.length && <div className="quiet-state">{connected ? "No shard nodes returned" : "Shard topology is unavailable"}</div>}{shards.map((shard) => <article className="shard-card" key={shard.id}><div className="shard-cube">{String(shard.id).padStart(2, "0")}</div><div className="shard-main"><strong>Shard {shard.id}</strong><span>PRIMARY · PEBBLE INDEX</span></div><span className="health"><i className="status-dot up"/>HEALTHY</span><div className="shard-details"><span>DOCS <b>{format(shard.stats.documents)}</b></span><span>TERMS <b>{format(shard.stats.terms)}</b></span><span>GEN <b>{format(shard.stats.generation)}</b></span></div>{shard.replicas?.length ? shard.replicas.map((replica) => <div className="replica-row" key={replica.id}><span className={`replica-dot ${replica.healthy ? "up" : replica.error ? "down" : "lagging"}`}/><strong>{replica.id}</strong><span className={`replica-state ${replica.healthy ? "up" : replica.error ? "down" : "lagging"}`}>{replica.healthy ? "SYNCED" : replica.error ? "UNAVAILABLE" : "LAGGING"}</span><small>SEQ {format(replica.sequence)} · LAG {format(replica.lag)}</small></div>) : <div className="replica-row replica-empty"><span className="replica-dot"/><strong>REPLICA</strong><span className="replica-state">NOT CONFIGURED</span></div>}</article>)}</div><div className="topology-footer"><span>COORDINATOR</span><strong><i className={`status-dot ${connected ? "up" : "down"}`}/>{connected ? "CONNECTED" : "UNAVAILABLE"}</strong></div></section>
+              <section className="surface topology-surface" id="topology"><PanelHeader icon="nodes" title="Shard topology" badge={coordination.mode === "etcd" ? "ETCD ELECTION" : "STATIC ROUTING"}/><div className="topology-copy">Document IDs route by <code>FNV-1a(id) mod N</code>. Writes sync to replicas; search fans out to primaries.</div><div className="coordination-card"><div className="coordination-head"><span>COORDINATOR MEMBERSHIP</span><b className={coordination.state === "leader" || coordination.state === "active" ? "coordination-ready" : "coordination-waiting"}>{coordination.state.toUpperCase()}</b></div><div className="coordination-details"><span>MODE <strong>{coordination.mode.toUpperCase()}</strong></span><span>LEADER TERM <strong>{coordination.term || "—"}</strong></span><span>MEMBERS <strong>{coordination.mode === "etcd" ? (coordination.members?.length || 0) : 1}</strong></span><span>LEASE TTL <strong>{coordination.lease_ttl_seconds ? `${coordination.lease_ttl_seconds}s` : "—"}</strong></span></div><small>{coordination.mode === "etcd" ? `LEADER ${coordination.leader_id || "ELECTION IN PROGRESS"} · THIS NODE ${coordination.node_id || "—"}` : "LOCAL COORDINATOR · NO ETCD LEASE"}</small></div><div className="shard-stack">{loading && <div className="quiet-state">Discovering configured shards…</div>}{!loading && !shards.length && <div className="quiet-state">{connected ? "No shard nodes returned" : "Shard topology is unavailable"}</div>}{shards.map((shard) => <article className="shard-card" key={shard.id}><div className="shard-cube">{String(shard.id).padStart(2, "0")}</div><div className="shard-main"><strong>Shard {shard.id}</strong><span>PRIMARY · PEBBLE INDEX</span></div><span className="health"><i className="status-dot up"/>HEALTHY</span><div className="shard-details"><span>DOCS <b>{format(shard.stats.documents)}</b></span><span>TERMS <b>{format(shard.stats.terms)}</b></span><span>GEN <b>{format(shard.stats.generation)}</b></span></div>{shard.replicas?.length ? shard.replicas.map((replica) => <div className="replica-row" key={replica.id}><span className={`replica-dot ${replica.healthy ? "up" : replica.error ? "down" : "lagging"}`}/><strong>{replica.id}</strong><span className={`replica-state ${replica.healthy ? "up" : replica.error ? "down" : "lagging"}`}>{replica.healthy ? "SYNCED" : replica.error ? "UNAVAILABLE" : "LAGGING"}</span><small>SEQ {format(replica.sequence)} · LAG {format(replica.lag)}</small></div>) : <div className="replica-row replica-empty"><span className="replica-dot"/><strong>REPLICA</strong><span className="replica-state">NOT CONFIGURED</span></div>}</article>)}</div><div className="topology-footer"><span>COORDINATOR API</span><strong><i className={`status-dot ${connected ? "up" : "down"}`}/>{connected ? "CONNECTED" : "UNAVAILABLE"}</strong></div></section>
 
               <section className="surface pipeline-surface" id="pipeline"><PanelHeader icon="flow" title="Query pipeline" badge="PER REQUEST"/><div className="pipeline-list"><PipelineStep number="01" title="Collect corpus statistics" detail="Docs · token count · term document frequency"/><PipelineStep number="02" title="Score on every shard" detail="Parallel gRPC · global BM25 inputs"/><PipelineStep number="03" title="Merge ranked hits" detail="Generation checks · bounded retry"/></div><div className="pipeline-note"><span/>SNAPSHOT RETRIES UP TO 3×</div></section>
             </div>
           </div>
 
           <div className="bottom-grid"><section className="surface architecture-surface"><PanelHeader icon="box" title="What happens on a search" badge="SHARDX ARCHITECTURE"/><div className="architecture-steps"><ArchitectureStep number="01" title="Route documents" detail="FNV-1a assigns stable IDs to a fixed logical shard."/><ArchitectureStep number="02" title="Measure the corpus" detail="The coordinator gathers counts and term frequencies from all shards."/><ArchitectureStep number="03" title="Rank globally" detail="Each shard scores locally with shared BM25 statistics; results are merged."/></div></section><section className="surface activity-surface" id="activity"><PanelHeader icon="clock" title="Recent activity" badge="THIS SESSION"/>{operations.length ? <div className="activity-list">{operations.map((op, i) => <div className="activity-row" key={`${op.id}-${i}`}><span className={`activity-icon ${op.kind}`}><Icon name={op.kind === "index" ? "plus" : "close"} size={13}/></span><span className="activity-copy"><strong>{op.label}</strong><code>{op.id}</code></span><time>{op.time}</time></div>)}</div> : <div className="activity-empty"><span className="activity-empty-icon"><Icon name="clock" size={17}/></span><strong>No operations yet</strong><p>Index or delete a document to see activity here.</p></div>}</section></div>
-          <footer className="page-footer"><span>SHARDX · GO ROUTES · GRPC SHARDS · PEBBLE</span><span>AUTO PROMOTION · ETCD FENCING · ELASTIC RESHARDING ARE ROADMAP ITEMS</span></footer>
+          <footer className="page-footer"><span>SHARDX · GO ROUTES · GRPC SHARDS · PEBBLE</span><span>SHARD PRIMARY PROMOTION · ELASTIC RESHARDING ARE ROADMAP ITEMS</span></footer>
         </div>
       </main>
 

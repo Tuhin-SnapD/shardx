@@ -33,6 +33,7 @@ var (
 	ErrInvalidDocument  = errors.New("index: invalid document")
 	ErrInvalidQuery     = errors.New("index: invalid query")
 	ErrStaleSnapshot    = errors.New("index: search statistics snapshot is stale")
+	ErrStaleTerm        = errors.New("index: coordinator term is stale")
 )
 
 type Document struct {
@@ -72,6 +73,7 @@ type Engine struct {
 	mu            sync.RWMutex
 	replicationMu sync.Mutex
 	stats         Stats
+	fencedTerm    uint64
 }
 
 func New(store storage.Store) (*Engine, error) {
@@ -120,7 +122,35 @@ func New(store storage.Store) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("index: invalid persisted statistics: %w", err)
 	}
-	return &Engine{store: store, stats: stats}, nil
+	var fencedTerm uint64
+	if encodedTerm, termErr := store.Get([]byte("meta/fenced-term")); termErr == nil {
+		if len(encodedTerm) != 8 {
+			return nil, fmt.Errorf("index: invalid persisted fencing term")
+		}
+		fencedTerm = binary.BigEndian.Uint64(encodedTerm)
+	} else if !errors.Is(termErr, storage.ErrNotFound) {
+		return nil, fmt.Errorf("index: read persisted fencing term: %w", termErr)
+	}
+	return &Engine{store: store, stats: stats, fencedTerm: fencedTerm}, nil
+}
+
+// FenceTerm persists the newest coordinator term accepted by this shard.
+func (e *Engine) FenceTerm(term uint64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if term < e.fencedTerm {
+		return fmt.Errorf("index: stale fencing term %d; current term is %d", term, e.fencedTerm)
+	}
+	if term == e.fencedTerm {
+		return nil
+	}
+	encoded := make([]byte, 8)
+	binary.BigEndian.PutUint64(encoded, term)
+	if err := e.store.Apply([]storage.Mutation{{Key: []byte("meta/fenced-term"), Value: encoded}}); err != nil {
+		return fmt.Errorf("index: persist fencing term: %w", err)
+	}
+	e.fencedTerm = term
+	return nil
 }
 
 func (e *Engine) Stats() Stats {
@@ -153,6 +183,11 @@ func (e *Engine) GetDocument(ctx context.Context, id string) (Document, error) {
 }
 
 func (e *Engine) Index(ctx context.Context, document Document) error {
+	return e.IndexAtTerm(ctx, document, 0)
+}
+
+// IndexAtTerm rejects stale coordinators after a newer election term is fenced.
+func (e *Engine) IndexAtTerm(ctx context.Context, document Document, term uint64) error {
 	if err := validateDocument(document); err != nil {
 		return err
 	}
@@ -175,6 +210,9 @@ func (e *Engine) Index(ctx context.Context, document Document) error {
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := e.checkTermLocked(term); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -217,6 +255,11 @@ func (e *Engine) Index(ctx context.Context, document Document) error {
 }
 
 func (e *Engine) Delete(ctx context.Context, id string) error {
+	return e.DeleteAtTerm(ctx, id, 0)
+}
+
+// DeleteAtTerm rejects stale coordinators after a newer election term is fenced.
+func (e *Engine) DeleteAtTerm(ctx context.Context, id string, term uint64) error {
 	if err := validateID(id); err != nil {
 		return err
 	}
@@ -225,6 +268,9 @@ func (e *Engine) Delete(ctx context.Context, id string) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := e.checkTermLocked(term); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -254,6 +300,13 @@ func (e *Engine) Delete(ctx context.Context, id string) error {
 		return fmt.Errorf("index: delete document: %w", err)
 	}
 	e.stats = updatedStats
+	return nil
+}
+
+func (e *Engine) checkTermLocked(term uint64) error {
+	if term != e.fencedTerm {
+		return fmt.Errorf("%w: got %d; shard is fenced at %d", ErrStaleTerm, term, e.fencedTerm)
+	}
 	return nil
 }
 

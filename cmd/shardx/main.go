@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Tuhin-SnapD/shardx/internal/cluster"
+	"github.com/Tuhin-SnapD/shardx/internal/coordination"
 	"github.com/Tuhin-SnapD/shardx/internal/httpapi"
 	"github.com/Tuhin-SnapD/shardx/internal/replication"
 	"github.com/Tuhin-SnapD/shardx/internal/transport/grpcclient"
@@ -24,16 +25,20 @@ func main() {
 	shardAddresses := flag.String("shard-addrs", "", "comma-separated shard gRPC addresses in shard ID order")
 	primaryReplicationAddresses := flag.String("primary-replication-addrs", "", "comma-separated primary replication HTTP addresses in shard ID order")
 	replicaAddresses := flag.String("replica-addrs", "", "comma-separated replica replication HTTP addresses in shard ID order")
+	etcdEndpoints := flag.String("etcd-endpoints", "", "comma-separated etcd client endpoints; empty uses standalone coordination")
+	nodeID := flag.String("node-id", "", "unique coordinator member ID (defaults to hostname and listen address)")
+	clusterPrefix := flag.String("cluster-prefix", "/shardx", "etcd key prefix for membership and elections")
+	leaseTTL := flag.Int("lease-ttl", 15, "coordinator leader lease TTL in seconds")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(*listenAddr, *shardAddresses, *primaryReplicationAddresses, *replicaAddresses, logger); err != nil {
+	if err := run(*listenAddr, *shardAddresses, *primaryReplicationAddresses, *replicaAddresses, *etcdEndpoints, *nodeID, *clusterPrefix, *leaseTTL, logger); err != nil {
 		logger.Error("ShardX coordinator stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(listenAddr, shardAddresses, primaryReplicationAddresses, replicaAddresses string, logger *slog.Logger) error {
+func run(listenAddr, shardAddresses, primaryReplicationAddresses, replicaAddresses, etcdEndpoints, nodeID, clusterPrefix string, leaseTTL int, logger *slog.Logger) error {
 	addresses := strings.Split(shardAddresses, ",")
 	if strings.TrimSpace(shardAddresses) == "" {
 		return fmt.Errorf("-shard-addrs is required; start shard nodes and list their gRPC addresses in shard ID order")
@@ -87,8 +92,35 @@ func run(listenAddr, shardAddresses, primaryReplicationAddresses, replicaAddress
 		}
 		return err
 	}
-	if err := coordinator.RecoverReplicas(context.Background()); err != nil {
-		logger.Warn("replica recovery incomplete; writes will require replica acknowledgements", "error", err)
+	shutdownContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if endpoints := coordination.ParseEndpoints(etcdEndpoints); len(endpoints) > 0 {
+		if len(primaryReplication) == 0 || len(replicas) == 0 {
+			_ = coordinator.Close()
+			return fmt.Errorf("etcd mode requires primary and replica replication endpoints so every shard can be fenced")
+		}
+		if strings.TrimSpace(nodeID) == "" {
+			host, _ := os.Hostname()
+			nodeID = host + "-" + strings.ReplaceAll(listenAddr, ":", "-")
+		}
+		manager, managerErr := coordination.New(endpoints, nodeID, listenAddr, clusterPrefix, leaseTTL, coordinator.ActivateTerm)
+		if managerErr != nil {
+			_ = coordinator.Close()
+			return managerErr
+		}
+		coordinator.SetLeadership(manager)
+		manager.Start(shutdownContext)
+		defer func() {
+			if err := manager.Close(); err != nil {
+				logger.Warn("close etcd client", "error", err)
+			}
+		}()
+		logger.Info("etcd coordinator election enabled", "node_id", nodeID, "endpoints", endpoints, "prefix", clusterPrefix)
+	} else {
+		logger.Info("standalone coordinator mode enabled; etcd election is disabled")
+		if err := coordinator.RecoverReplicas(context.Background()); err != nil {
+			logger.Warn("replica recovery incomplete; writes will require replica acknowledgements", "error", err)
+		}
 	}
 	defer func() {
 		if err := coordinator.Close(); err != nil {
@@ -105,8 +137,6 @@ func run(listenAddr, shardAddresses, primaryReplicationAddresses, replicaAddress
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	shutdownContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	serverErrors := make(chan error, 1)
 	go func() {
 		logger.Info("ShardX coordinator listening", "address", listenAddr, "shards", len(shards))

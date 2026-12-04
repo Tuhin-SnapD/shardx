@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -55,15 +56,29 @@ func (c *Client) ShardID() uint32 {
 }
 
 func (c *Client) Index(ctx context.Context, document index.Document) error {
+	return c.IndexAtTerm(ctx, document, 0)
+}
+
+func (c *Client) IndexAtTerm(ctx context.Context, document index.Document, term uint64) error {
 	rpcContext, cancel := c.rpcContext(ctx)
 	defer cancel()
+	if term > 0 {
+		rpcContext = metadata.AppendToOutgoingContext(rpcContext, "x-shardx-term", fmt.Sprint(term))
+	}
 	_, err := c.service.IndexDocument(rpcContext, &shardv1.IndexDocumentRequest{Document: toProtoDocument(document)})
 	return translateError(err)
 }
 
 func (c *Client) Delete(ctx context.Context, id string) error {
+	return c.DeleteAtTerm(ctx, id, 0)
+}
+
+func (c *Client) DeleteAtTerm(ctx context.Context, id string, term uint64) error {
 	rpcContext, cancel := c.rpcContext(ctx)
 	defer cancel()
+	if term > 0 {
+		rpcContext = metadata.AppendToOutgoingContext(rpcContext, "x-shardx-term", fmt.Sprint(term))
+	}
 	_, err := c.service.DeleteDocument(rpcContext, &shardv1.DeleteDocumentRequest{DocumentId: id})
 	return translateError(err)
 }
@@ -165,6 +180,8 @@ func translateError(err error) error {
 		return fmt.Errorf("%w: %s", index.ErrInvalidQuery, status.Convert(err).Message())
 	case codes.Aborted:
 		return index.ErrStaleSnapshot
+	case codes.FailedPrecondition:
+		return index.ErrStaleTerm
 	default:
 		return err
 	}

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/Tuhin-SnapD/shardx/internal/coordination"
 	"github.com/Tuhin-SnapD/shardx/internal/index"
 	"github.com/Tuhin-SnapD/shardx/internal/replication"
 	"google.golang.org/grpc/codes"
@@ -23,6 +24,7 @@ const (
 var (
 	ErrShardUnavailable   = errors.New("cluster: one or more shards unavailable")
 	ErrReplicaUnavailable = errors.New("cluster: replica acknowledgement failed")
+	ErrNotLeader          = errors.New("cluster: coordinator is not the active etcd leader")
 )
 
 type ShardClient interface {
@@ -62,6 +64,12 @@ type ReplicaStats struct {
 type Coordinator struct {
 	shards     []Shard
 	writeLocks []sync.Mutex
+	leadership interface {
+		Term() uint64
+		IsLeader() bool
+		Validate(context.Context, uint64) error
+		Status(context.Context) coordination.Status
+	}
 }
 
 func NewCoordinator(shards []Shard) (*Coordinator, error) {
@@ -94,13 +102,24 @@ func RouteDocumentID(id string, shardCount int) (uint32, error) {
 }
 
 func (c *Coordinator) Index(ctx context.Context, document index.Document) error {
+	term, err := c.writeTerm(ctx)
+	if err != nil {
+		return err
+	}
 	shard, err := c.route(document.ID)
 	if err != nil {
 		return err
 	}
 	c.writeLocks[shard.ID].Lock()
 	defer c.writeLocks[shard.ID].Unlock()
-	if err := shard.Client.Index(ctx, document); err != nil {
+	if fenced, ok := shard.Client.(interface {
+		IndexAtTerm(context.Context, index.Document, uint64) error
+	}); ok {
+		err = fenced.IndexAtTerm(ctx, document, term)
+	} else {
+		err = shard.Client.Index(ctx, document)
+	}
+	if err != nil {
 		return classifyShardError(shard.ID, err)
 	}
 	if len(shard.Replicas) == 0 {
@@ -110,21 +129,33 @@ func (c *Coordinator) Index(ctx context.Context, document index.Document) error 
 	if err != nil {
 		return classifyShardError(shard.ID, err)
 	}
-	mutation := replication.Mutation{Sequence: stats.Generation, Operation: "index", Document: &document}
+	mutation := replication.Mutation{Sequence: stats.Generation, Term: term, Operation: "index", Document: &document}
 	return c.replicateWrite(ctx, shard, mutation)
 }
 
 func (c *Coordinator) Delete(ctx context.Context, id string) error {
+	term, err := c.writeTerm(ctx)
+	if err != nil {
+		return err
+	}
 	shard, err := c.route(id)
 	if err != nil {
 		return err
 	}
 	c.writeLocks[shard.ID].Lock()
 	defer c.writeLocks[shard.ID].Unlock()
-	if err := shard.Client.Delete(ctx, id); err != nil {
+	var deleteErr error
+	if fenced, ok := shard.Client.(interface {
+		DeleteAtTerm(context.Context, string, uint64) error
+	}); ok {
+		deleteErr = fenced.DeleteAtTerm(ctx, id, term)
+	} else {
+		deleteErr = shard.Client.Delete(ctx, id)
+	}
+	if err := deleteErr; err != nil {
 		if errors.Is(err, index.ErrDocumentNotFound) && len(shard.Replicas) > 0 {
 			if stats, statsErr := shard.Client.Stats(ctx); statsErr == nil {
-				if syncErr := c.syncReplicaSnapshots(ctx, shard, stats.Generation); syncErr != nil {
+				if syncErr := c.syncReplicaSnapshotsAtTerm(ctx, shard, stats.Generation, term); syncErr != nil {
 					return errors.Join(ErrReplicaUnavailable, syncErr)
 				}
 			}
@@ -138,8 +169,59 @@ func (c *Coordinator) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return classifyShardError(shard.ID, err)
 	}
-	mutation := replication.Mutation{Sequence: stats.Generation, Operation: "delete", DocumentID: id}
+	mutation := replication.Mutation{Sequence: stats.Generation, Term: term, Operation: "delete", DocumentID: id}
 	return c.replicateWrite(ctx, shard, mutation)
+}
+
+func (c *Coordinator) SetLeadership(leadership interface {
+	Term() uint64
+	IsLeader() bool
+	Validate(context.Context, uint64) error
+	Status(context.Context) coordination.Status
+}) {
+	c.leadership = leadership
+}
+
+func (c *Coordinator) writeTerm(ctx context.Context) (uint64, error) {
+	if c.leadership == nil {
+		return 0, nil
+	}
+	term := c.leadership.Term()
+	if !c.leadership.IsLeader() || term == 0 {
+		return 0, ErrNotLeader
+	}
+	if err := c.leadership.Validate(ctx, term); err != nil {
+		return 0, errors.Join(ErrNotLeader, err)
+	}
+	return term, nil
+}
+
+func (c *Coordinator) CoordinationStatus(ctx context.Context) coordination.Status {
+	if c.leadership == nil {
+		return coordination.Status{Mode: "standalone", State: "active", Term: 0}
+	}
+	return c.leadership.Status(ctx)
+}
+
+// ActivateTerm fences every configured primary and replica before the leader accepts writes.
+func (c *Coordinator) ActivateTerm(ctx context.Context, term uint64) error {
+	if term == 0 {
+		return fmt.Errorf("cluster: fencing term must be positive")
+	}
+	for _, shard := range c.shards {
+		if shard.ReplicationSource == nil || len(shard.Replicas) == 0 {
+			return fmt.Errorf("shard %d needs primary and replica control endpoints for etcd fencing", shard.ID)
+		}
+		if err := shard.ReplicationSource.AdvanceFence(ctx, term); err != nil {
+			return fmt.Errorf("fence shard %d primary: %w", shard.ID, err)
+		}
+		for _, replica := range shard.Replicas {
+			if err := replica.AdvanceFence(ctx, term); err != nil {
+				return fmt.Errorf("fence shard %d replica %s: %w", shard.ID, replica.Address(), err)
+			}
+		}
+	}
+	return c.RecoverReplicasAtTerm(ctx, term)
 }
 
 func (c *Coordinator) GetDocument(ctx context.Context, id string) (index.Document, error) {
@@ -209,6 +291,10 @@ func (c *Coordinator) GetShardStats(ctx context.Context) ([]ShardStats, error) {
 // snapshot before serving requests. A failed replica is reported but does not
 // prevent the coordinator from starting in a visibly degraded state.
 func (c *Coordinator) RecoverReplicas(ctx context.Context) error {
+	return c.RecoverReplicasAtTerm(ctx, 0)
+}
+
+func (c *Coordinator) RecoverReplicasAtTerm(ctx context.Context, term uint64) error {
 	var failures []error
 	for _, shard := range c.shards {
 		if len(shard.Replicas) == 0 {
@@ -219,7 +305,7 @@ func (c *Coordinator) RecoverReplicas(ctx context.Context) error {
 			failures = append(failures, classifyShardError(shard.ID, err))
 			continue
 		}
-		if err := c.syncReplicaSnapshots(ctx, shard, stats.Generation); err != nil {
+		if err := c.syncReplicaSnapshotsAtTerm(ctx, shard, stats.Generation, term); err != nil {
 			failures = append(failures, fmt.Errorf("shard %d: %w", shard.ID, err))
 		}
 	}
@@ -244,7 +330,7 @@ func (c *Coordinator) replicateWrite(ctx context.Context, shard Shard, mutation 
 			var snapshot index.Snapshot
 			snapshot, err = shard.ReplicationSource.Snapshot(ctx)
 			if err == nil {
-				err = replica.InstallSnapshot(ctx, snapshot)
+				err = replica.InstallSnapshotAtTerm(ctx, snapshot, mutation.Term)
 			}
 		}
 		if err != nil {
@@ -262,6 +348,10 @@ func (c *Coordinator) replicateWrite(ctx context.Context, shard Shard, mutation 
 }
 
 func (c *Coordinator) syncReplicaSnapshots(ctx context.Context, shard Shard, primarySequence uint64) error {
+	return c.syncReplicaSnapshotsAtTerm(ctx, shard, primarySequence, 0)
+}
+
+func (c *Coordinator) syncReplicaSnapshotsAtTerm(ctx context.Context, shard Shard, primarySequence, term uint64) error {
 	snapshot, snapshotErr := shard.ReplicationSource.Snapshot(ctx)
 	if snapshotErr != nil {
 		return snapshotErr
@@ -280,7 +370,7 @@ func (c *Coordinator) syncReplicaSnapshots(ctx context.Context, shard Shard, pri
 		if status.Sequence > primarySequence {
 			return fmt.Errorf("replica %s sequence %d is ahead of primary %d", replica.Address(), status.Sequence, primarySequence)
 		}
-		if err := replica.InstallSnapshot(ctx, snapshot); err != nil {
+		if err := replica.InstallSnapshotAtTerm(ctx, snapshot, term); err != nil {
 			return fmt.Errorf("install snapshot on replica %s: %w", replica.Address(), err)
 		}
 	}
@@ -370,6 +460,9 @@ func classifyShardError(shardID uint32, err error) error {
 		errors.Is(err, index.ErrDocumentNotFound) || errors.Is(err, index.ErrInvalidDocument) ||
 		errors.Is(err, index.ErrInvalidQuery) || errors.Is(err, index.ErrStaleSnapshot) {
 		return fmt.Errorf("shard %d: %w", shardID, err)
+	}
+	if errors.Is(err, index.ErrStaleTerm) {
+		return errors.Join(ErrNotLeader, fmt.Errorf("shard %d: %w", shardID, err))
 	}
 	if status.Code(err) == codes.InvalidArgument {
 		return fmt.Errorf("%w: shard %d: %s", index.ErrInvalidQuery, shardID, status.Convert(err).Message())

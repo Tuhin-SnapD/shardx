@@ -49,10 +49,18 @@ func (e *Engine) Snapshot(ctx context.Context) (Snapshot, error) {
 // InstallSnapshot replaces a replica's local contents atomically and advances
 // its generation to the primary's snapshot sequence.
 func (e *Engine) InstallSnapshot(ctx context.Context, snapshot Snapshot) error {
+	return e.InstallSnapshotAtTerm(ctx, snapshot, 0)
+}
+
+// InstallSnapshotAtTerm installs a full replica snapshot only if its coordinator term is current.
+func (e *Engine) InstallSnapshotAtTerm(ctx context.Context, snapshot Snapshot, term uint64) error {
 	e.replicationMu.Lock()
 	defer e.replicationMu.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := e.checkTermLocked(term); err != nil {
+		return err
+	}
 
 	if snapshot.Generation < e.stats.Generation {
 		return fmt.Errorf("index: refuse stale snapshot generation %d; replica is at %d", snapshot.Generation, e.stats.Generation)
@@ -114,8 +122,19 @@ func (e *Engine) InstallSnapshot(ctx context.Context, snapshot Snapshot) error {
 // ApplyReplicaMutation applies one ordered primary write. Replaying an already
 // applied sequence is safe; a missing sequence requires a primary snapshot.
 func (e *Engine) ApplyReplicaMutation(ctx context.Context, sequence uint64, document *Document, deleteID string) error {
+	return e.ApplyReplicaMutationAtTerm(ctx, sequence, document, deleteID, 0)
+}
+
+// ApplyReplicaMutationAtTerm applies an ordered write accepted under a fenced coordinator term.
+func (e *Engine) ApplyReplicaMutationAtTerm(ctx context.Context, sequence uint64, document *Document, deleteID string, term uint64) error {
 	e.replicationMu.Lock()
 	defer e.replicationMu.Unlock()
+	e.mu.RLock()
+	termErr := e.checkTermLocked(term)
+	e.mu.RUnlock()
+	if termErr != nil {
+		return termErr
+	}
 
 	current := e.Stats().Generation
 	if sequence <= current {
@@ -126,9 +145,9 @@ func (e *Engine) ApplyReplicaMutation(ctx context.Context, sequence uint64, docu
 	}
 	var err error
 	if document != nil {
-		err = e.Index(ctx, *document)
+		err = e.IndexAtTerm(ctx, *document, term)
 	} else {
-		err = e.Delete(ctx, deleteID)
+		err = e.DeleteAtTerm(ctx, deleteID, term)
 	}
 	if err != nil {
 		return err

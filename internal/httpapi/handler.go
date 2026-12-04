@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/Tuhin-SnapD/shardx/internal/cluster"
+	"github.com/Tuhin-SnapD/shardx/internal/coordination"
 	"github.com/Tuhin-SnapD/shardx/internal/index"
 )
 
@@ -42,7 +43,8 @@ type clusterOverview interface {
 }
 
 type clusterResponse struct {
-	Shards []cluster.ShardStats `json:"shards"`
+	Shards       []cluster.ShardStats `json:"shards"`
+	Coordination coordination.Status  `json:"coordination"`
 }
 
 type errorResponse struct {
@@ -75,7 +77,13 @@ func (h *Handler) cluster(w http.ResponseWriter, request *http.Request) {
 		h.writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, clusterResponse{Shards: shards})
+	coordinationStatus := coordination.Status{Mode: "standalone", State: "active"}
+	if source, ok := h.backend.(interface {
+		CoordinationStatus(context.Context) coordination.Status
+	}); ok {
+		coordinationStatus = source.CoordinationStatus(request.Context())
+	}
+	writeJSON(w, http.StatusOK, clusterResponse{Shards: shards, Coordination: coordinationStatus})
 }
 
 func (h *Handler) health(w http.ResponseWriter, request *http.Request) {
@@ -181,6 +189,9 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, cluster.ErrReplicaUnavailable):
 		status = http.StatusServiceUnavailable
 		message = "replica did not acknowledge the write; the primary may have committed it"
+	case errors.Is(err, cluster.ErrNotLeader):
+		status = http.StatusServiceUnavailable
+		message = "coordinator does not hold the active etcd leader lease"
 	case errors.Is(err, context.DeadlineExceeded):
 		status = http.StatusRequestTimeout
 		message = "request deadline exceeded"

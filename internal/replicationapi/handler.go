@@ -20,6 +20,7 @@ type statusResponse struct {
 
 type mutationRequest struct {
 	Sequence   uint64          `json:"sequence"`
+	Term       uint64          `json:"term,omitempty"`
 	Operation  string          `json:"operation"`
 	Document   *index.Document `json:"document,omitempty"`
 	DocumentID string          `json:"document_id,omitempty"`
@@ -37,6 +38,7 @@ func New(engine *index.Engine, shardID uint32, role string) http.Handler {
 	mux.HandleFunc("GET /internal/replication/snapshot", handler.exportSnapshot)
 	mux.HandleFunc("PUT /internal/replication/snapshot", handler.installSnapshot)
 	mux.HandleFunc("PUT /internal/replication/apply", handler.apply)
+	mux.HandleFunc("PUT /internal/replication/fence", handler.fence)
 	return mux
 }
 
@@ -73,12 +75,15 @@ func (h *handler) installSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, errors.New("only a replica can install a replication snapshot"))
 		return
 	}
-	var snapshot index.Snapshot
-	if err := decodeJSON(w, r, &snapshot); err != nil {
+	var request struct {
+		Term     uint64         `json:"term"`
+		Snapshot index.Snapshot `json:"snapshot"`
+	}
+	if err := decodeJSON(w, r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, errors.New("invalid replication snapshot"))
 		return
 	}
-	if err := h.engine.InstallSnapshot(r.Context(), snapshot); err != nil {
+	if err := h.engine.InstallSnapshotAtTerm(r.Context(), request.Snapshot, request.Term); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
 	}
@@ -101,7 +106,23 @@ func (h *handler) apply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("replicated mutation must contain a sequence and one valid operation"))
 		return
 	}
-	if err := h.engine.ApplyReplicaMutation(r.Context(), mutation.Sequence, mutation.Document, mutation.DocumentID); err != nil {
+	if err := h.engine.ApplyReplicaMutationAtTerm(r.Context(), mutation.Sequence, mutation.Document, mutation.DocumentID, mutation.Term); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	stats := h.engine.Stats()
+	writeJSON(w, http.StatusOK, statusResponse{ShardID: h.shardID, Role: h.role, Sequence: stats.Generation, Stats: stats})
+}
+
+func (h *handler) fence(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Term uint64 `json:"term"`
+	}
+	if err := decodeJSON(w, r, &request); err != nil || request.Term == 0 {
+		writeError(w, http.StatusBadRequest, errors.New("positive fencing term is required"))
+		return
+	}
+	if err := h.engine.FenceTerm(request.Term); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
 	}

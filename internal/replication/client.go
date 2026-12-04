@@ -24,6 +24,7 @@ type Status struct {
 
 type Mutation struct {
 	Sequence   uint64          `json:"sequence"`
+	Term       uint64          `json:"term,omitempty"`
 	Operation  string          `json:"operation"`
 	Document   *index.Document `json:"document,omitempty"`
 	DocumentID string          `json:"document_id,omitempty"`
@@ -77,11 +78,29 @@ func (n *Node) Snapshot(ctx context.Context) (index.Snapshot, error) {
 }
 
 func (n *Node) InstallSnapshot(ctx context.Context, snapshot index.Snapshot) error {
+	return n.InstallSnapshotAtTerm(ctx, snapshot, 0)
+}
+
+func (n *Node) InstallSnapshotAtTerm(ctx context.Context, snapshot index.Snapshot, term uint64) error {
 	if n.expectedRole != "replica" {
 		return fmt.Errorf("replication: snapshot target must be a replica")
 	}
 	var status Status
-	return n.request(ctx, http.MethodPut, "/internal/replication/snapshot", snapshot, &status)
+	return n.request(ctx, http.MethodPut, "/internal/replication/snapshot", struct {
+		Term     uint64         `json:"term"`
+		Snapshot index.Snapshot `json:"snapshot"`
+	}{Term: term, Snapshot: snapshot}, &status)
+}
+
+// AdvanceFence persists an election term on the target shard process.
+func (n *Node) AdvanceFence(ctx context.Context, term uint64) error {
+	if term == 0 {
+		return fmt.Errorf("replication: fencing term must be positive")
+	}
+	var status Status
+	return n.request(ctx, http.MethodPut, "/internal/replication/fence", struct {
+		Term uint64 `json:"term"`
+	}{Term: term}, &status)
 }
 
 func (n *Node) Apply(ctx context.Context, mutation Mutation) error {
