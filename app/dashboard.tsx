@@ -9,6 +9,7 @@ type Hit = { document: Document; score: number };
 type Operation = { label: string; id: string; time: string; kind: "index" | "delete" };
 
 const emptyStats: IndexStats = { documents: 0, terms: 0, generation: 0 };
+const searchPageSize = 3;
 const format = (value: number) => new Intl.NumberFormat().format(value || 0);
 
 function Icon({ name, size = 17 }: { name: string; size?: number }) {
@@ -55,6 +56,7 @@ export default function Dashboard() {
   const [query, setQuery] = useState("");
   const [searchedQuery, setSearchedQuery] = useState("");
   const [hits, setHits] = useState<Hit[]>([]);
+  const [currentPage, setCurrentPage] = useState(1);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState("");
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -100,8 +102,9 @@ export default function Dashboard() {
     setSearching(true);
     setError("");
     setSearchedQuery(term);
+    setCurrentPage(1);
     try {
-      const result = await api<{ hits: Hit[] }>(`/api/search?q=${encodeURIComponent(term)}&limit=10`);
+      const result = await api<{ hits: Hit[] }>(`/api/search?q=${encodeURIComponent(term)}&limit=100`);
       setHits(result.hits || []);
     } catch (reason) {
       setHits([]);
@@ -149,6 +152,10 @@ export default function Dashboard() {
 
   const totalDocuments = shards.reduce((sum, shard) => sum + Number(shard.stats?.documents || 0), 0);
   const topScore = Math.max(0.0001, ...hits.map((hit) => Number(hit.score) || 0));
+  const pageCount = Math.max(1, Math.ceil(hits.length / searchPageSize));
+  const pageHits = hits.slice((currentPage - 1) * searchPageSize, currentPage * searchPageSize);
+  const firstVisibleHit = hits.length ? (currentPage - 1) * searchPageSize + 1 : 0;
+  const lastVisibleHit = Math.min(currentPage * searchPageSize, hits.length);
 
   return (
     <div className="app-shell">
@@ -193,7 +200,17 @@ export default function Dashboard() {
               {!searchedQuery && <EmptyState title="Search your distributed index" detail="Queries collect corpus statistics from every shard, score with global BM25 inputs, then merge the top results."/>}
               {searchedQuery && !searching && !hits.length && <EmptyState title="No matching documents" detail="Try a broader query or index a document to put the search pipeline to work."/>}
               {searching && <div className="search-loading"><span className="spinner"/>Collecting corpus stats and scoring shard results…</div>}
-              {!!hits.length && !searching && <div className="hit-list">{hits.map((hit, index) => <article className="hit-card" key={hit.document.id}><div className="hit-top"><code>{hit.document.id}</code><span className="rank-tag">BM25 · #{index + 1}</span><span className="score"><span className="score-bar"><i style={{ width: `${Math.max(4, hit.score / topScore * 100)}%` }}/></span>{hit.score.toFixed(4)}</span></div><h3>{hit.document.title || "Untitled document"}</h3><p>{hit.document.content}</p><div className="hit-footer"><span>GLOBAL CORPUS RANK</span><button onClick={() => void deleteDocument(hit.document.id)}>Delete document</button></div></article>)}</div>}
+              {!!hits.length && !searching && <>
+                <div className="hit-list">{pageHits.map((hit, index) => <article className="hit-card" key={hit.document.id}><div className="hit-top"><code>{hit.document.id}</code><span className="rank-tag">BM25 · #{(currentPage - 1) * searchPageSize + index + 1}</span><span className="score"><span className="score-bar"><i style={{ width: `${Math.max(4, hit.score / topScore * 100)}%` }}/></span>{hit.score.toFixed(4)}</span></div><h3>{hit.document.title || "Untitled document"}</h3><p>{hit.document.content}</p><div className="hit-footer"><span>GLOBAL CORPUS RANK</span><button onClick={() => void deleteDocument(hit.document.id)}>Delete document</button></div></article>)}</div>
+                {hits.length > searchPageSize && <nav className="pagination" aria-label="Search result pages">
+                  <span className="pagination-count">Showing {firstVisibleHit}–{lastVisibleHit} of {hits.length}</span>
+                  <div className="pagination-controls">
+                    <button className="page-step" type="button" aria-label="Previous page" disabled={currentPage === 1} onClick={() => setCurrentPage((page) => Math.max(1, page - 1))}>←</button>
+                    <label className="page-picker">PAGE <select aria-label="Search results page" value={currentPage} onChange={(event) => setCurrentPage(Number(event.target.value))}>{Array.from({ length: pageCount }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1}</option>)}</select> OF {pageCount}</label>
+                    <button className="page-step" type="button" aria-label="Next page" disabled={currentPage === pageCount} onClick={() => setCurrentPage((page) => Math.min(pageCount, page + 1))}>→</button>
+                  </div>
+                </nav>}
+              </>}
               {error && <div className="inline-error" role="alert">{error}</div>}
             </section>
 
