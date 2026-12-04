@@ -22,9 +22,10 @@ const (
 )
 
 var (
-	ErrShardUnavailable   = errors.New("cluster: one or more shards unavailable")
-	ErrReplicaUnavailable = errors.New("cluster: replica acknowledgement failed")
-	ErrNotLeader          = errors.New("cluster: coordinator is not the active etcd leader")
+	ErrShardUnavailable     = errors.New("cluster: one or more shards unavailable")
+	ErrReplicaUnavailable   = errors.New("cluster: replica acknowledgement failed")
+	ErrNotLeader            = errors.New("cluster: coordinator is not the active etcd leader")
+	ErrPromotionUnavailable = errors.New("cluster: replica handoff is unavailable")
 )
 
 type ShardClient interface {
@@ -39,29 +40,42 @@ type ShardClient interface {
 }
 
 type Shard struct {
-	ID                uint32
-	Client            ShardClient
-	ReplicationSource *replication.Node
-	Replicas          []*replication.Node
+	ID                    uint32
+	Client                ShardClient
+	ReplicationSource     *replication.Node
+	Replicas              []*replication.Node
+	PrimaryGRPCAddress    string
+	ReplicaGRPCAddress    string
+	PrimaryControlAddress string
+	ReplicaControlAddress string
+	ReplicaClient         ShardClient
 }
 
 type ShardStats struct {
-	ID       uint32         `json:"id"`
-	Stats    index.Stats    `json:"stats"`
-	Replicas []ReplicaStats `json:"replicas"`
+	ID              uint32         `json:"id"`
+	Stats           index.Stats    `json:"stats"`
+	Replicas        []ReplicaStats `json:"replicas"`
+	PrimaryAddress  string         `json:"primary_address,omitempty"`
+	PrimaryHealthy  bool           `json:"primary_healthy"`
+	PrimaryError    string         `json:"primary_error,omitempty"`
+	PromotionReady  bool           `json:"promotion_ready"`
+	PromotionReason string         `json:"promotion_reason,omitempty"`
 }
 
 type ReplicaStats struct {
-	ID       string      `json:"id"`
-	Address  string      `json:"address"`
-	Healthy  bool        `json:"healthy"`
-	Sequence uint64      `json:"sequence"`
-	Lag      uint64      `json:"lag"`
-	Stats    index.Stats `json:"stats"`
-	Error    string      `json:"error,omitempty"`
+	ID          string      `json:"id"`
+	Address     string      `json:"address"`
+	GRPCAddress string      `json:"grpc_address,omitempty"`
+	Role        string      `json:"role,omitempty"`
+	Healthy     bool        `json:"healthy"`
+	Sequence    uint64      `json:"sequence"`
+	Lag         uint64      `json:"lag"`
+	Stats       index.Stats `json:"stats"`
+	Error       string      `json:"error,omitempty"`
 }
 
 type Coordinator struct {
+	shardsMu   sync.RWMutex
 	shards     []Shard
 	writeLocks []sync.Mutex
 	leadership interface {
@@ -70,6 +84,11 @@ type Coordinator struct {
 		Validate(context.Context, uint64) error
 		Status(context.Context) coordination.Status
 	}
+}
+
+type assignmentControl interface {
+	GetShardAssignment(context.Context, uint32) (coordination.ShardAssignment, bool, error)
+	SetShardAssignment(context.Context, uint64, uint32, coordination.ShardAssignment) error
 }
 
 func NewCoordinator(shards []Shard) (*Coordinator, error) {
@@ -203,12 +222,102 @@ func (c *Coordinator) CoordinationStatus(ctx context.Context) coordination.Statu
 	return c.leadership.Status(ctx)
 }
 
+// PromoteReplica performs a planned, zero-lag role handoff while both shard nodes are reachable.
+func (c *Coordinator) PromoteReplica(ctx context.Context, shardID uint32) error {
+	term, err := c.writeTerm(ctx)
+	if err != nil {
+		return err
+	}
+	shards := c.shardSnapshot()
+	if int(shardID) >= len(shards) {
+		return fmt.Errorf("%w: shard %d does not exist", ErrPromotionUnavailable, shardID)
+	}
+	c.writeLocks[shardID].Lock()
+	defer c.writeLocks[shardID].Unlock()
+	shard := c.shardSnapshot()[shardID]
+	if shard.ReplicaClient == nil || shard.PrimaryControlAddress == "" || shard.ReplicaControlAddress == "" || len(shard.Replicas) != 1 {
+		return fmt.Errorf("%w: configure a replica gRPC address and both replication control addresses", ErrPromotionUnavailable)
+	}
+	if c.leadership != nil {
+		if err := c.leadership.Validate(ctx, term); err != nil {
+			return errors.Join(ErrNotLeader, err)
+		}
+	}
+	primaryStats, err := shard.Client.Stats(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: current primary is not reachable: %v", ErrPromotionUnavailable, err)
+	}
+	primaryStatus, err := shard.ReplicationSource.Status(ctx)
+	if err != nil || primaryStatus.Sequence != primaryStats.Generation {
+		return fmt.Errorf("%w: current primary control endpoint must be reachable and report the live generation", ErrPromotionUnavailable)
+	}
+	replicaStatus, err := shard.Replicas[0].Status(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: replica is not reachable: %v", ErrPromotionUnavailable, err)
+	}
+	replicaStats, err := shard.ReplicaClient.Stats(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: replica gRPC endpoint is not reachable: %v", ErrPromotionUnavailable, err)
+	}
+	if replicaStatus.Sequence != primaryStats.Generation || replicaStats.Generation != primaryStats.Generation {
+		return fmt.Errorf("%w: replica sequence %d and generation %d must match primary generation %d", ErrPromotionUnavailable, replicaStatus.Sequence, replicaStats.Generation, primaryStats.Generation)
+	}
+	newPrimary, err := replication.NewNode(shard.ReplicaControlAddress, shard.ID, "primary")
+	if err != nil {
+		return err
+	}
+	oldPrimaryAsReplicaNode, err := replication.NewNode(shard.PrimaryControlAddress, shard.ID, "replica")
+	if err != nil {
+		return err
+	}
+	if err := shard.Replicas[0].SetRole(ctx, "primary", term); err != nil {
+		return fmt.Errorf("promote replica: %w", err)
+	}
+	if err := shard.ReplicationSource.SetRole(ctx, "replica", term); err != nil {
+		rollbackErr := newPrimary.SetRole(ctx, "replica", term)
+		return errors.Join(fmt.Errorf("demote former primary: %w", err), rollbackErr)
+	}
+	if _, err := newPrimary.Status(ctx); err != nil {
+		rollbackPrimaryErr := shard.ReplicationSource.SetRole(ctx, "primary", term)
+		rollbackReplicaErr := newPrimary.SetRole(ctx, "replica", term)
+		return errors.Join(fmt.Errorf("verify promoted primary: %w", err), rollbackPrimaryErr, rollbackReplicaErr)
+	}
+	if _, err := oldPrimaryAsReplicaNode.Status(ctx); err != nil {
+		rollbackPrimaryErr := shard.ReplicationSource.SetRole(ctx, "primary", term)
+		rollbackReplicaErr := newPrimary.SetRole(ctx, "replica", term)
+		return errors.Join(fmt.Errorf("verify former primary: %w", err), rollbackPrimaryErr, rollbackReplicaErr)
+	}
+	updated := shard
+	updated.Client, updated.ReplicaClient = shard.ReplicaClient, shard.Client
+	updated.ReplicationSource, updated.Replicas = newPrimary, []*replication.Node{oldPrimaryAsReplicaNode}
+	updated.PrimaryGRPCAddress, updated.ReplicaGRPCAddress = shard.ReplicaGRPCAddress, shard.PrimaryGRPCAddress
+	updated.PrimaryControlAddress, updated.ReplicaControlAddress = shard.ReplicaControlAddress, shard.PrimaryControlAddress
+	if assignments, ok := c.leadership.(assignmentControl); ok {
+		assignment := coordination.ShardAssignment{
+			PrimaryGRPCAddress: updated.PrimaryGRPCAddress, ReplicaGRPCAddress: updated.ReplicaGRPCAddress,
+			PrimaryControlAddress: updated.PrimaryControlAddress, ReplicaControlAddress: updated.ReplicaControlAddress,
+		}
+		if err := assignments.SetShardAssignment(ctx, term, shardID, assignment); err != nil {
+			rollbackPrimaryErr := shard.ReplicationSource.SetRole(ctx, "primary", term)
+			rollbackReplicaErr := newPrimary.SetRole(ctx, "replica", term)
+			return errors.Join(fmt.Errorf("persist shard assignment: %w", err), rollbackPrimaryErr, rollbackReplicaErr)
+		}
+	}
+	c.shardsMu.Lock()
+	c.shards[shardID] = updated
+	c.shardsMu.Unlock()
+	return nil
+}
+
 // ActivateTerm fences every configured primary and replica before the leader accepts writes.
 func (c *Coordinator) ActivateTerm(ctx context.Context, term uint64) error {
 	if term == 0 {
 		return fmt.Errorf("cluster: fencing term must be positive")
 	}
-	for _, shard := range c.shards {
+	if err := c.restoreAssignments(ctx); err != nil {
+		return err
+	}
+	for _, shard := range c.shardSnapshot() {
 		if shard.ReplicationSource == nil || len(shard.Replicas) == 0 {
 			return fmt.Errorf("shard %d needs primary and replica control endpoints for etcd fencing", shard.ID)
 		}
@@ -219,9 +328,51 @@ func (c *Coordinator) ActivateTerm(ctx context.Context, term uint64) error {
 			if err := replica.AdvanceFence(ctx, term); err != nil {
 				return fmt.Errorf("fence shard %d replica %s: %w", shard.ID, replica.Address(), err)
 			}
+			if err := replica.SetRole(ctx, "replica", term); err != nil {
+				return fmt.Errorf("set shard %d replica role: %w", shard.ID, err)
+			}
+		}
+		if err := shard.ReplicationSource.SetRole(ctx, "primary", term); err != nil {
+			return fmt.Errorf("set shard %d primary role: %w", shard.ID, err)
 		}
 	}
 	return c.RecoverReplicasAtTerm(ctx, term)
+}
+
+func (c *Coordinator) restoreAssignments(ctx context.Context) error {
+	assignments, ok := c.leadership.(assignmentControl)
+	if !ok {
+		return nil
+	}
+	for _, shard := range c.shardSnapshot() {
+		assignment, found, err := assignments.GetShardAssignment(ctx, shard.ID)
+		if err != nil {
+			return err
+		}
+		if !found || assignment.PrimaryGRPCAddress == shard.PrimaryGRPCAddress {
+			continue
+		}
+		if assignment.PrimaryGRPCAddress != shard.ReplicaGRPCAddress || assignment.ReplicaGRPCAddress != shard.PrimaryGRPCAddress || assignment.PrimaryControlAddress != shard.ReplicaControlAddress || assignment.ReplicaControlAddress != shard.PrimaryControlAddress || shard.ReplicaClient == nil {
+			return fmt.Errorf("cluster: persisted shard %d assignment does not match configured endpoints", shard.ID)
+		}
+		newPrimary, err := replication.NewNode(assignment.PrimaryControlAddress, shard.ID, "primary")
+		if err != nil {
+			return err
+		}
+		newReplica, err := replication.NewNode(assignment.ReplicaControlAddress, shard.ID, "replica")
+		if err != nil {
+			return err
+		}
+		updated := shard
+		updated.Client, updated.ReplicaClient = shard.ReplicaClient, shard.Client
+		updated.ReplicationSource, updated.Replicas = newPrimary, []*replication.Node{newReplica}
+		updated.PrimaryGRPCAddress, updated.ReplicaGRPCAddress = assignment.PrimaryGRPCAddress, assignment.ReplicaGRPCAddress
+		updated.PrimaryControlAddress, updated.ReplicaControlAddress = assignment.PrimaryControlAddress, assignment.ReplicaControlAddress
+		c.shardsMu.Lock()
+		c.shards[shard.ID] = updated
+		c.shardsMu.Unlock()
+	}
+	return nil
 }
 
 func (c *Coordinator) GetDocument(ctx context.Context, id string) (index.Document, error) {
@@ -254,27 +405,49 @@ func (c *Coordinator) GetStats(ctx context.Context) (index.Stats, error) {
 }
 
 func (c *Coordinator) GetShardStats(ctx context.Context) ([]ShardStats, error) {
-	localStats, err := fanOut(ctx, c.shards, func(ctx context.Context, shard Shard) (index.Stats, error) {
-		stats, err := shard.Client.Stats(ctx)
-		return stats, classifyShardError(shard.ID, err)
-	})
-	if err != nil {
-		return nil, err
+	shards := c.shardSnapshot()
+	localStats := make([]index.Stats, len(shards))
+	primaryErrors := make([]error, len(shards))
+	var statsGroup sync.WaitGroup
+	for i, shard := range shards {
+		statsGroup.Add(1)
+		go func(i int, shard Shard) {
+			defer statsGroup.Done()
+			localStats[i], primaryErrors[i] = shard.Client.Stats(ctx)
+		}(i, shard)
 	}
-	shardStats := make([]ShardStats, len(c.shards))
-	for i, shard := range c.shards {
+	statsGroup.Wait()
+	if err := ctx.Err(); err != nil { return nil, err }
+	status := c.CoordinationStatus(ctx)
+	promotionAllowed := c.leadership == nil || status.State == "leader"
+	shardStats := make([]ShardStats, len(shards))
+	for i, shard := range shards {
+		primaryHealthy := primaryErrors[i] == nil
+		primaryError := ""
+		if primaryErrors[i] != nil { primaryError = primaryErrors[i].Error() }
+		if primaryHealthy && shard.ReplicationSource != nil {
+			if _, statusErr := shard.ReplicationSource.Status(ctx); statusErr != nil {
+				primaryError = statusErr.Error()
+			} else {
+				primaryHealthy = true
+			}
+		}
 		replicas := make([]ReplicaStats, 0, len(shard.Replicas))
 		for replicaIndex, replica := range shard.Replicas {
-			replicaStats := ReplicaStats{ID: fmt.Sprintf("replica-%d", replicaIndex), Address: replica.Address()}
+			replicaStats := ReplicaStats{ID: fmt.Sprintf("replica-%d", replicaIndex), Address: replica.Address(), GRPCAddress: shard.ReplicaGRPCAddress}
 			status, statusErr := replica.Status(ctx)
 			if statusErr != nil {
 				replicaStats.Error = statusErr.Error()
 				replicaStats.Lag = localStats[i].Generation
 			} else {
-				replicaStats.Healthy = status.Sequence == localStats[i].Generation
+				replicaStats.Role = status.Role
 				replicaStats.Sequence = status.Sequence
 				replicaStats.Stats = status.Stats
-				if status.Sequence < localStats[i].Generation {
+				if !primaryHealthy {
+					replicaStats.Error = "primary generation is unavailable"
+				} else if status.Sequence == localStats[i].Generation {
+					replicaStats.Healthy = true
+				} else if status.Sequence < localStats[i].Generation {
 					replicaStats.Lag = localStats[i].Generation - status.Sequence
 				} else if status.Sequence > localStats[i].Generation {
 					replicaStats.Error = "replica sequence is ahead of primary"
@@ -282,7 +455,18 @@ func (c *Coordinator) GetShardStats(ctx context.Context) ([]ShardStats, error) {
 			}
 			replicas = append(replicas, replicaStats)
 		}
-		shardStats[i] = ShardStats{ID: shard.ID, Stats: localStats[i], Replicas: replicas}
+		promotionReady := promotionAllowed && primaryHealthy && shard.ReplicaClient != nil && len(replicas) == 1 && replicas[0].Healthy
+		reason := ""
+		if shard.ReplicaClient == nil {
+			reason = "Configure -replica-shard-addrs to enable planned handoff."
+		} else if !promotionAllowed {
+			reason = "Only the active coordinator can change a shard primary."
+		} else if !primaryHealthy {
+			reason = "Primary control endpoint is unavailable or its runtime role does not match."
+		} else if len(replicas) != 1 || !replicas[0].Healthy {
+			reason = "Replica must be reachable and fully synchronized."
+		}
+		shardStats[i] = ShardStats{ID: shard.ID, Stats: localStats[i], Replicas: replicas, PrimaryAddress: shard.PrimaryGRPCAddress, PrimaryHealthy: primaryHealthy, PrimaryError: primaryError, PromotionReady: promotionReady, PromotionReason: reason}
 	}
 	return shardStats, nil
 }
@@ -296,7 +480,7 @@ func (c *Coordinator) RecoverReplicas(ctx context.Context) error {
 
 func (c *Coordinator) RecoverReplicasAtTerm(ctx context.Context, term uint64) error {
 	var failures []error
-	for _, shard := range c.shards {
+	for _, shard := range c.shardSnapshot() {
 		if len(shard.Replicas) == 0 {
 			continue
 		}
@@ -384,8 +568,9 @@ func (c *Coordinator) Search(ctx context.Context, query string, limit int) ([]in
 	if limit == 0 {
 		limit = defaultSearchLimit
 	}
+	shards := c.shardSnapshot()
 	for attempt := 0; attempt < searchAttempts; attempt++ {
-		localStats, err := fanOut(ctx, c.shards, func(ctx context.Context, shard Shard) (index.SearchCorpusStats, error) {
+		localStats, err := fanOut(ctx, shards, func(ctx context.Context, shard Shard) (index.SearchCorpusStats, error) {
 			stats, err := shard.Client.SearchStats(ctx, query)
 			return stats, classifyShardError(shard.ID, err)
 		})
@@ -393,7 +578,7 @@ func (c *Coordinator) Search(ctx context.Context, query string, limit int) ([]in
 			return nil, err
 		}
 		globalStats := aggregateSearchStats(localStats)
-		shardResults, err := fanOut(ctx, c.shards, func(ctx context.Context, shard Shard) ([]index.SearchHit, error) {
+		shardResults, err := fanOut(ctx, shards, func(ctx context.Context, shard Shard) ([]index.SearchHit, error) {
 			local := localStats[shard.ID]
 			hits, err := shard.Client.SearchWithStats(ctx, query, limit, globalStats, local.Generation)
 			return hits, classifyShardError(shard.ID, err)
@@ -423,21 +608,38 @@ func (c *Coordinator) Search(ctx context.Context, query string, limit int) ([]in
 }
 
 func (c *Coordinator) Close() error {
-	errorsByShard := make([]error, 0, len(c.shards))
-	for _, shard := range c.shards {
-		if err := shard.Client.Close(); err != nil {
-			errorsByShard = append(errorsByShard, fmt.Errorf("close shard %d client: %w", shard.ID, err))
+	errorsByShard := make([]error, 0)
+	closed := make(map[ShardClient]struct{})
+	for _, shard := range c.shardSnapshot() {
+		for _, client := range []ShardClient{shard.Client, shard.ReplicaClient} {
+			if client == nil {
+				continue
+			}
+			if _, ok := closed[client]; ok {
+				continue
+			}
+			closed[client] = struct{}{}
+			if err := client.Close(); err != nil {
+				errorsByShard = append(errorsByShard, fmt.Errorf("close shard %d client: %w", shard.ID, err))
+			}
 		}
 	}
 	return errors.Join(errorsByShard...)
 }
 
 func (c *Coordinator) route(id string) (Shard, error) {
-	shardID, err := RouteDocumentID(id, len(c.shards))
+	shards := c.shardSnapshot()
+	shardID, err := RouteDocumentID(id, len(shards))
 	if err != nil {
 		return Shard{}, err
 	}
-	return c.shards[shardID], nil
+	return shards[shardID], nil
+}
+
+func (c *Coordinator) shardSnapshot() []Shard {
+	c.shardsMu.RLock()
+	defer c.shardsMu.RUnlock()
+	return append([]Shard(nil), c.shards...)
 }
 
 func aggregateSearchStats(local []index.SearchCorpusStats) index.SearchCorpusStats {

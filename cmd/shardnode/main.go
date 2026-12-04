@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Tuhin-SnapD/shardx/internal/index"
+	"github.com/Tuhin-SnapD/shardx/internal/nodecontrol"
 	"github.com/Tuhin-SnapD/shardx/internal/replicationapi"
 	"github.com/Tuhin-SnapD/shardx/internal/storage"
 	"github.com/Tuhin-SnapD/shardx/internal/transport/grpcserver"
@@ -78,11 +79,20 @@ func run(shardID uint32, role, listenAddr, replicationListenAddr, dataDir string
 	if err != nil {
 		return err
 	}
+	role, err = engine.LoadNodeRole(role)
+	if err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return fmt.Errorf("listen for gRPC on %s: %w", listenAddr, err)
 	}
-	server, err := grpcserver.NewWithRole(engine, shardID, role)
+	roleState, err := nodecontrol.NewRole(role)
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+	server, err := grpcserver.NewWithRoleState(engine, shardID, roleState)
 	if err != nil {
 		_ = listener.Close()
 		return err
@@ -96,7 +106,7 @@ func run(shardID uint32, role, listenAddr, replicationListenAddr, dataDir string
 		}
 		replicationServer = &http.Server{
 			Addr:              replicationListenAddr,
-			Handler:           replicationapi.New(engine, shardID, role),
+			Handler:           replicationapi.NewWithRoleState(engine, shardID, roleState),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       35 * time.Second,
 			WriteTimeout:      35 * time.Second,

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,13 @@ import (
 type Member struct {
 	ID      string `json:"id"`
 	Address string `json:"address,omitempty"`
+}
+
+type ShardAssignment struct {
+	PrimaryGRPCAddress    string `json:"primary_grpc_address"`
+	ReplicaGRPCAddress    string `json:"replica_grpc_address"`
+	PrimaryControlAddress string `json:"primary_control_address"`
+	ReplicaControlAddress string `json:"replica_control_address"`
 }
 
 type Status struct {
@@ -40,6 +48,7 @@ type Manager struct {
 	term     uint64
 	leader   bool
 	session  *concurrency.Session
+	election *concurrency.Election
 }
 
 func New(endpoints []string, nodeID, address, prefix string, ttl int, activate func(context.Context, uint64) error) (*Manager, error) {
@@ -129,6 +138,59 @@ func (m *Manager) Status(ctx context.Context) Status {
 	return status
 }
 
+func (m *Manager) GetShardAssignment(ctx context.Context, shardID uint32) (ShardAssignment, bool, error) {
+	key := path.Join(m.prefix, "assignments", "shards", strconv.FormatUint(uint64(shardID), 10))
+	response, err := m.client.Get(ctx, key)
+	if err != nil {
+		return ShardAssignment{}, false, fmt.Errorf("coordination: read shard %d assignment: %w", shardID, err)
+	}
+	if len(response.Kvs) == 0 {
+		return ShardAssignment{}, false, nil
+	}
+	var assignment ShardAssignment
+	if err := json.Unmarshal(response.Kvs[0].Value, &assignment); err != nil {
+		return ShardAssignment{}, false, fmt.Errorf("coordination: decode shard %d assignment: %w", shardID, err)
+	}
+	return assignment, true, nil
+}
+
+func (m *Manager) SetShardAssignment(ctx context.Context, term uint64, shardID uint32, assignment ShardAssignment) error {
+	if err := m.Validate(ctx, term); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	election := m.election
+	session := m.session
+	m.mu.RUnlock()
+	if election == nil || session == nil {
+		return fmt.Errorf("coordination: no active election session")
+	}
+	leader, err := election.Leader(ctx)
+	if err != nil {
+		return fmt.Errorf("coordination: read elected shard assignment writer: %w", err)
+	}
+	if len(leader.Kvs) != 1 {
+		return fmt.Errorf("coordination: no elected assignment writer")
+	}
+	leaderKey := string(leader.Kvs[0].Key)
+	encoded, err := json.Marshal(assignment)
+	if err != nil {
+		return fmt.Errorf("coordination: encode shard assignment: %w", err)
+	}
+	key := path.Join(m.prefix, "assignments", "shards", strconv.FormatUint(uint64(shardID), 10))
+	result, err := m.client.Txn(ctx).If(
+		clientv3.Compare(clientv3.CreateRevision(leaderKey), "=", int64(term)),
+		clientv3.Compare(clientv3.LeaseValue(leaderKey), "=", int64(session.Lease())),
+	).Then(clientv3.OpPut(key, string(encoded))).Commit()
+	if err != nil {
+		return fmt.Errorf("coordination: store shard %d assignment: %w", shardID, err)
+	}
+	if !result.Succeeded {
+		return fmt.Errorf("coordination: leader lease changed before storing shard %d assignment", shardID)
+	}
+	return nil
+}
+
 func sessionAlive(session *concurrency.Session) bool {
 	if session == nil {
 		return false
@@ -157,6 +219,9 @@ func (m *Manager) campaign(ctx context.Context) error {
 		return err
 	}
 	election := concurrency.NewElection(session, path.Join(m.prefix, "elections", "coordinator"))
+	m.mu.Lock()
+	m.election = election
+	m.mu.Unlock()
 	member, _ := json.Marshal(Member{ID: m.nodeID, Address: m.address})
 	memberKey := path.Join(m.prefix, "members", "coordinators", m.nodeID)
 	if _, err := m.client.Put(ctx, memberKey, string(member), clientv3.WithLease(session.Lease())); err != nil {
@@ -212,3 +277,5 @@ func ParseEndpoints(value string) []string {
 	}
 	return endpoints
 }
+
+func ParseTerm(value string) (uint64, error) { return strconv.ParseUint(value, 10, 64) }

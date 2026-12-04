@@ -56,12 +56,23 @@ func NewNode(address string, shardID uint32, expectedRole string) (*Node, error)
 func (n *Node) Address() string { return n.baseURL }
 
 func (n *Node) Status(ctx context.Context) (Status, error) {
-	var status Status
-	if err := n.request(ctx, http.MethodGet, "/internal/replication/status", nil, &status); err != nil {
+	status, err := n.ObservedStatus(ctx)
+	if err != nil {
 		return Status{}, err
 	}
 	if status.ShardID != n.shardID || status.Role != n.expectedRole {
 		return Status{}, fmt.Errorf("replication: endpoint %q reports shard %d role %q; expected shard %d role %q", n.baseURL, status.ShardID, status.Role, n.shardID, n.expectedRole)
+	}
+	return status, nil
+}
+
+func (n *Node) ObservedStatus(ctx context.Context) (Status, error) {
+	var status Status
+	if err := n.request(ctx, http.MethodGet, "/internal/replication/status", nil, &status); err != nil {
+		return Status{}, err
+	}
+	if status.ShardID != n.shardID {
+		return Status{}, fmt.Errorf("replication: endpoint %q reports shard %d; expected shard %d", n.baseURL, status.ShardID, n.shardID)
 	}
 	return status, nil
 }
@@ -101,6 +112,18 @@ func (n *Node) AdvanceFence(ctx context.Context, term uint64) error {
 	return n.request(ctx, http.MethodPut, "/internal/replication/fence", struct {
 		Term uint64 `json:"term"`
 	}{Term: term}, &status)
+}
+
+// SetRole changes a shard's runtime role after validating and persisting its coordinator term.
+func (n *Node) SetRole(ctx context.Context, role string, term uint64) error {
+	if role != "primary" && role != "replica" {
+		return fmt.Errorf("replication: role must be primary or replica")
+	}
+	var status Status
+	return n.request(ctx, http.MethodPut, "/internal/replication/role", struct {
+		Role string `json:"role"`
+		Term uint64 `json:"term"`
+	}{Role: role, Term: term}, &status)
 }
 
 func (n *Node) Apply(ctx context.Context, mutation Mutation) error {

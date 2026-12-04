@@ -153,6 +153,41 @@ func (e *Engine) FenceTerm(term uint64) error {
 	return nil
 }
 
+func (e *Engine) LoadNodeRole(defaultRole string) (string, error) {
+	if defaultRole != "primary" && defaultRole != "replica" {
+		return "", fmt.Errorf("index: role must be primary or replica")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	encoded, err := e.store.Get([]byte("meta/node-role"))
+	if err == nil {
+		role := string(encoded)
+		if role != "primary" && role != "replica" {
+			return "", fmt.Errorf("index: invalid persisted node role %q", role)
+		}
+		return role, nil
+	}
+	if !errors.Is(err, storage.ErrNotFound) {
+		return "", fmt.Errorf("index: read persisted node role: %w", err)
+	}
+	if err := e.store.Apply([]storage.Mutation{{Key: []byte("meta/node-role"), Value: []byte(defaultRole)}}); err != nil {
+		return "", fmt.Errorf("index: persist initial node role: %w", err)
+	}
+	return defaultRole, nil
+}
+
+func (e *Engine) PersistNodeRole(role string) error {
+	if role != "primary" && role != "replica" {
+		return fmt.Errorf("index: role must be primary or replica")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.store.Apply([]storage.Mutation{{Key: []byte("meta/node-role"), Value: []byte(role)}}); err != nil {
+		return fmt.Errorf("index: persist node role: %w", err)
+	}
+	return nil
+}
+
 func (e *Engine) Stats() Stats {
 	e.mu.RLock()
 	defer e.mu.RUnlock()

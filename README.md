@@ -2,7 +2,7 @@
 
 **ShardX is a distributed search engine built to make its reliability guarantees, failure behavior, and performance measurable.** It is designed around Go services, shard-local inverted indexes, and explicit coordination and replication protocols.
 
-> **Project status: Phase 4 implementation.** ShardX has a Next.js operations console, native Go Route Handlers, distributed BM25 search, synchronous primary/replica replication with snapshot recovery, and optional etcd coordinator election with lease validation and persisted write fencing. Shard assignments remain static; shard-primary promotion, elastic rebalancing, caching, and TLS are not implemented. The Next.js Go runtime is experimental. No ShardX benchmark results are claimed.
+> **Project status: Phase 4 implementation.** ShardX has a Next.js operations console, native Go Route Handlers, distributed BM25 search, synchronous primary/replica replication with snapshot recovery, optional etcd coordinator election with persisted write fencing, and a zero-lag primary handoff action in the UI. Automatic promotion during a node outage, elastic rebalancing, caching, and TLS are not implemented. The Next.js Go runtime is experimental. No ShardX benchmark results are claimed.
 
 ## Goals
 
@@ -17,7 +17,7 @@ ShardX is a portfolio and engineering project. Its design aims to reflect produc
 
 ## Architecture
 
-The browser dashboard is a Next.js App Router app. Its `/api/*` Go Route Handlers run as native Go endpoints and forward to the Go coordinator, which owns document routing, replication acknowledgements, and distributed result merging. Each logical shard has one primary and may have one synchronous replica; both own independent Pebble indexes. The coordinator sends reads to primaries and serializes mutations per shard before replicating them. Optional etcd mode leases coordinator membership, elects one write leader, validates the live lease before each write, and advances a persisted fencing term on every configured primary and replica before enabling writes. A loopback-only HTTP control API carries replication state and fencing updates. Shard-primary promotion, Redis, and telemetry remain planned components.
+The browser dashboard is a Next.js App Router app. Its `/api/*` Go Route Handlers run as native Go endpoints and forward to the Go coordinator, which owns document routing, replication acknowledgements, and distributed result merging. Each logical shard has one primary and may have one synchronous replica; both own independent Pebble indexes. The coordinator sends reads to primaries and serializes mutations per shard before replicating them. Optional etcd mode leases coordinator membership, elects one write leader, validates the live lease before each write, and advances a persisted fencing term on every configured primary and replica before enabling writes. The UI can perform a planned role handoff only when both nodes are reachable and their persisted generations match; etcd stores the new assignment for subsequent coordinator leaders. A loopback-only HTTP control API carries replication state, fencing, and runtime role updates. Automatic outage promotion, Redis, and telemetry remain planned components.
 
 ```mermaid
 flowchart LR
@@ -168,20 +168,20 @@ go run .\cmd\shardnode -shard-id 1 -role primary -grpc-listen-addr 127.0.0.1:909
 Run the replicated coordinator:
 
 ```powershell
-go run .\cmd\shardx -listen-addr 127.0.0.1:8080 -shard-addrs '127.0.0.1:9091,127.0.0.1:9092' -primary-replication-addrs 'http://127.0.0.1:9191,http://127.0.0.1:9192' -replica-addrs 'http://127.0.0.1:9193,http://127.0.0.1:9194'
+go run .\cmd\shardx -listen-addr 127.0.0.1:8080 -shard-addrs '127.0.0.1:9091,127.0.0.1:9092' -replica-shard-addrs '127.0.0.1:9093,127.0.0.1:9094' -primary-replication-addrs 'http://127.0.0.1:9191,http://127.0.0.1:9192' -replica-addrs 'http://127.0.0.1:9193,http://127.0.0.1:9194'
 ```
 
 On startup, the coordinator copies primary snapshots to replicas that are behind. The dashboard's shard topology shows each replica's health, sequence, and lag. A successful index or delete request waits for both copies. If a replica is down, the coordinator returns `503`; the primary may already have committed, and a later retry/restart attempts recovery. Replication API ports are loopback-only and must not be exposed to untrusted networks.
 
 ### Phase 4: enable etcd coordinator election
 
-Run an etcd v3.5-compatible cluster, then start the coordinator with the same endpoint list and cluster prefix on each coordinator instance. Every coordinator must have the same static shard map, and every configured primary and replica must expose its loopback replication control API. The elected leader advances its election revision as a fencing term on all shard nodes before accepting writes; followers continue serving reads and return `503` for writes. With no `-etcd-endpoints`, the coordinator uses standalone mode on unfenced shard data. Shard data that has a persisted nonzero term requires etcd mode to continue accepting writes.
+Run an etcd v3.5-compatible cluster, then start the coordinator with the same endpoint list and cluster prefix on each coordinator instance. Every coordinator must have the same configured shard nodes, and every primary and replica must expose its loopback replication control API. Add the replica gRPC addresses to enable the dashboard's planned handoff action. The elected leader advances its election revision as a fencing term on all shard nodes before accepting writes; followers continue serving reads and return `503` for writes. With no `-etcd-endpoints`, the coordinator uses standalone mode on unfenced shard data. Shard data that has a persisted nonzero term requires etcd mode to continue accepting writes.
 
 ```powershell
-go run .\cmd\shardx -listen-addr 127.0.0.1:8080 -shard-addrs '127.0.0.1:9091,127.0.0.1:9092' -primary-replication-addrs 'http://127.0.0.1:9191,http://127.0.0.1:9192' -replica-addrs 'http://127.0.0.1:9193,http://127.0.0.1:9194' -etcd-endpoints 'http://127.0.0.1:2379' -node-id coordinator-a -cluster-prefix /shardx
+go run .\cmd\shardx -listen-addr 127.0.0.1:8080 -shard-addrs '127.0.0.1:9091,127.0.0.1:9092' -primary-replication-addrs 'http://127.0.0.1:9191,http://127.0.0.1:9192' -replica-addrs 'http://127.0.0.1:9193,http://127.0.0.1:9194' -replica-shard-addrs '127.0.0.1:9093,127.0.0.1:9094' -etcd-endpoints 'http://127.0.0.1:2379' -node-id coordinator-a -cluster-prefix /shardx
 ```
 
-Use a distinct `-node-id` for each coordinator. The dashboard's coordination card reports the mode, election state, current leader, fencing term, and live member count. This phase does not move shard ownership or promote a replica when a primary fails; shard endpoints are still configured statically. The replication control API is loopback-only, so remote shard-node deployments need an authenticated transport design before they can use this fencing path.
+Use a distinct `-node-id` for each coordinator. The dashboard's coordination card reports the mode, election state, current leader, fencing term, lease TTL, and live member list. Each shard card exposes **Make primary** when the active coordinator, primary, and fully synced replica are available. This performs a planned handoff: the replica becomes primary, the former primary becomes its replica, and etcd records the new endpoint assignment. The operation deliberately requires both nodes online at the same generation; it does not promote a replica after an outage. The replication control API is loopback-only, so remote shard-node deployments need an authenticated transport design before they can use this path.
 
 Dashboard in development:
 
@@ -245,14 +245,14 @@ Benchmarks will report p50, p95, and p99 latency, throughput, indexing rate, CPU
 | 1 | Single-node indexing, Pebble persistence, tokenization, BM25, and search | Implemented |
 | 2 | Shard routing, gRPC contracts, parallel distributed search, and global BM25 merge | Implemented in source |
 | 3 | One primary and replica per shard, synced write acknowledgements, sequence tracking, and snapshot recovery | Implemented in source |
-| 4 | etcd coordinator membership, leases, election terms, and persisted write fencing | Implemented in source; shard-primary promotion remains planned |
+| 4 | etcd coordinator membership, leases, election terms, persisted fencing, and zero-lag replica handoff | Implemented in source; automatic outage promotion remains planned |
 | 5 | Redis caching, Prometheus metrics, structured logs, and Grafana dashboards | Planned |
 | 6 | Integration and chaos tests, load generator, reproducible benchmarks | Planned |
 | 7 | Docker Compose setup, CI, operations and architecture documentation | Planned |
 
 ## Repository status
 
-Phase 1 and Phase 2 unit, gRPC, and multi-node integration tests are present. Phase 3 adds synchronous replication and snapshot recovery. Phase 4 adds optional etcd coordinator election and term fencing across configured shard processes. Use `go test ./...` and `go vet ./...` with Go 1.25.3 or newer. Shard-primary promotion, caching, TLS, chaos tests, Docker Compose, and production deployment remain planned.
+Phase 1 and Phase 2 unit, gRPC, and multi-node integration tests are present. Phase 3 adds synchronous replication and snapshot recovery. Phase 4 adds optional etcd coordinator election, persisted fencing, and a planned zero-lag primary handoff available from the dashboard. Use `go test ./...` and `go vet ./...` with Go 1.25.3 or newer. Automatic outage promotion, caching, TLS, chaos tests, Docker Compose, and production deployment remain planned.
 
 ## Engineering principles
 

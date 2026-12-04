@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/Tuhin-SnapD/shardx/internal/index"
+	"github.com/Tuhin-SnapD/shardx/internal/nodecontrol"
 )
 
 const maxSnapshotBytes = 128 << 20
@@ -32,6 +33,14 @@ type errorResponse struct {
 
 // New exposes the loopback replication control API for one shard process.
 func New(engine *index.Engine, shardID uint32, role string) http.Handler {
+	roleState, err := nodecontrol.NewRole(role)
+	if err != nil {
+		panic(err)
+	}
+	return NewWithRoleState(engine, shardID, roleState)
+}
+
+func NewWithRoleState(engine *index.Engine, shardID uint32, role *nodecontrol.Role) http.Handler {
 	mux := http.NewServeMux()
 	handler := &handler{engine: engine, shardID: shardID, role: role}
 	mux.HandleFunc("GET /internal/replication/status", handler.status)
@@ -39,13 +48,14 @@ func New(engine *index.Engine, shardID uint32, role string) http.Handler {
 	mux.HandleFunc("PUT /internal/replication/snapshot", handler.installSnapshot)
 	mux.HandleFunc("PUT /internal/replication/apply", handler.apply)
 	mux.HandleFunc("PUT /internal/replication/fence", handler.fence)
+	mux.HandleFunc("PUT /internal/replication/role", handler.setRole)
 	return mux
 }
 
 type handler struct {
 	engine  *index.Engine
 	shardID uint32
-	role    string
+	role    *nodecontrol.Role
 }
 
 func (h *handler) status(w http.ResponseWriter, r *http.Request) {
@@ -54,11 +64,11 @@ func (h *handler) status(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, statusResponse{ShardID: h.shardID, Role: h.role, Sequence: stats.Generation, Stats: stats})
+	writeJSON(w, http.StatusOK, statusResponse{ShardID: h.shardID, Role: h.role.Get(), Sequence: stats.Generation, Stats: stats})
 }
 
 func (h *handler) exportSnapshot(w http.ResponseWriter, r *http.Request) {
-	if h.role != "primary" {
+	if h.role.Get() != "primary" {
 		writeError(w, http.StatusForbidden, errors.New("only a primary can export a replication snapshot"))
 		return
 	}
@@ -71,7 +81,7 @@ func (h *handler) exportSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) installSnapshot(w http.ResponseWriter, r *http.Request) {
-	if h.role != "replica" {
+	if h.role.Get() != "replica" {
 		writeError(w, http.StatusForbidden, errors.New("only a replica can install a replication snapshot"))
 		return
 	}
@@ -87,11 +97,11 @@ func (h *handler) installSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, statusResponse{ShardID: h.shardID, Role: h.role, Sequence: h.engine.Stats().Generation, Stats: h.engine.Stats()})
+	writeJSON(w, http.StatusOK, statusResponse{ShardID: h.shardID, Role: h.role.Get(), Sequence: h.engine.Stats().Generation, Stats: h.engine.Stats()})
 }
 
 func (h *handler) apply(w http.ResponseWriter, r *http.Request) {
-	if h.role != "replica" {
+	if h.role.Get() != "replica" {
 		writeError(w, http.StatusForbidden, errors.New("only a replica accepts replicated writes"))
 		return
 	}
@@ -111,7 +121,7 @@ func (h *handler) apply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stats := h.engine.Stats()
-	writeJSON(w, http.StatusOK, statusResponse{ShardID: h.shardID, Role: h.role, Sequence: stats.Generation, Stats: stats})
+	writeJSON(w, http.StatusOK, statusResponse{ShardID: h.shardID, Role: h.role.Get(), Sequence: stats.Generation, Stats: stats})
 }
 
 func (h *handler) fence(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +137,32 @@ func (h *handler) fence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stats := h.engine.Stats()
-	writeJSON(w, http.StatusOK, statusResponse{ShardID: h.shardID, Role: h.role, Sequence: stats.Generation, Stats: stats})
+	writeJSON(w, http.StatusOK, statusResponse{ShardID: h.shardID, Role: h.role.Get(), Sequence: stats.Generation, Stats: stats})
+}
+
+func (h *handler) setRole(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Role string `json:"role"`
+		Term uint64 `json:"term"`
+	}
+	if err := decodeJSON(w, r, &request); err != nil {
+		writeError(w, http.StatusBadRequest, errors.New("coordinator term and a valid role are required"))
+		return
+	}
+	if err := h.engine.FenceTerm(request.Term); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	if err := h.engine.PersistNodeRole(request.Role); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	if err := h.role.Set(request.Role); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	stats := h.engine.Stats()
+	writeJSON(w, http.StatusOK, statusResponse{ShardID: h.shardID, Role: h.role.Get(), Sequence: stats.Generation, Stats: stats})
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {

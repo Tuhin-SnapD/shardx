@@ -9,6 +9,7 @@ import (
 
 	shardv1 "github.com/Tuhin-SnapD/shardx/api/gen/shardx/v1"
 	"github.com/Tuhin-SnapD/shardx/internal/index"
+	"github.com/Tuhin-SnapD/shardx/internal/nodecontrol"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -24,7 +25,7 @@ type service struct {
 	shardv1.UnimplementedShardServiceServer
 	engine  *index.Engine
 	shardID uint32
-	role    string
+	role    *nodecontrol.Role
 }
 
 func New(engine *index.Engine, shardID uint32) (*grpc.Server, error) {
@@ -32,10 +33,18 @@ func New(engine *index.Engine, shardID uint32) (*grpc.Server, error) {
 }
 
 func NewWithRole(engine *index.Engine, shardID uint32, role string) (*grpc.Server, error) {
+	roleState, err := nodecontrol.NewRole(role)
+	if err != nil {
+		return nil, err
+	}
+	return NewWithRoleState(engine, shardID, roleState)
+}
+
+func NewWithRoleState(engine *index.Engine, shardID uint32, role *nodecontrol.Role) (*grpc.Server, error) {
 	if engine == nil {
 		return nil, fmt.Errorf("grpcserver: index engine is required")
 	}
-	if role != "primary" && role != "replica" {
+	if role == nil || (role.Get() != "primary" && role.Get() != "replica") {
 		return nil, fmt.Errorf("grpcserver: role must be primary or replica")
 	}
 	server := grpc.NewServer(
@@ -51,7 +60,7 @@ func (s *service) GetNodeInfo(context.Context, *shardv1.Empty) (*shardv1.NodeInf
 }
 
 func (s *service) IndexDocument(ctx context.Context, request *shardv1.IndexDocumentRequest) (*shardv1.IndexDocumentResponse, error) {
-	if s.role != "primary" {
+	if s.role.Get() != "primary" {
 		return nil, status.Error(codes.PermissionDenied, "replica writes must use the replication API")
 	}
 	if request.GetDocument() == nil {
@@ -69,7 +78,7 @@ func (s *service) IndexDocument(ctx context.Context, request *shardv1.IndexDocum
 }
 
 func (s *service) DeleteDocument(ctx context.Context, request *shardv1.DeleteDocumentRequest) (*shardv1.Empty, error) {
-	if s.role != "primary" {
+	if s.role.Get() != "primary" {
 		return nil, status.Error(codes.PermissionDenied, "replica writes must use the replication API")
 	}
 	term, err := requestTerm(ctx)

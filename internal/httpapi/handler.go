@@ -59,6 +59,7 @@ func New(backend Backend, logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handler.health)
 	mux.HandleFunc("GET /v1/cluster", handler.cluster)
+	mux.HandleFunc("POST /v1/cluster/promote", handler.promoteReplica)
 	mux.HandleFunc("GET /v1/documents/{id}", handler.getDocument)
 	mux.HandleFunc("PUT /v1/documents/{id}", handler.putDocument)
 	mux.HandleFunc("DELETE /v1/documents/{id}", handler.deleteDocument)
@@ -86,13 +87,56 @@ func (h *Handler) cluster(w http.ResponseWriter, request *http.Request) {
 	writeJSON(w, http.StatusOK, clusterResponse{Shards: shards, Coordination: coordinationStatus})
 }
 
+func (h *Handler) promoteReplica(w http.ResponseWriter, request *http.Request) {
+	backend, ok := h.backend.(interface {
+		PromoteReplica(context.Context, uint32) error
+	})
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, errorResponse{Error: "replica handoff is not available"})
+		return
+	}
+	request.Body = http.MaxBytesReader(w, request.Body, 512)
+	decoder := json.NewDecoder(request.Body)
+	decoder.DisallowUnknownFields()
+	var body struct {
+		ShardID *uint32 `json:"shard_id"`
+	}
+	if err := decoder.Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid shard promotion request"})
+		return
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "promotion request must contain one JSON value"})
+		return
+	}
+	if body.ShardID == nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "shard_id is required"})
+		return
+	}
+	if err := backend.PromoteReplica(request.Context(), *body.ShardID); err != nil {
+		h.writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "promoted", "shard_id": *body.ShardID})
+}
+
 func (h *Handler) health(w http.ResponseWriter, request *http.Request) {
 	stats, err := h.backend.GetStats(request.Context())
 	if err != nil {
 		h.writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, healthResponse{Status: "ok", Stats: stats})
+	status := "ok"
+	if backend, ok := h.backend.(clusterOverview); ok {
+		shards, shardErr := backend.GetShardStats(request.Context())
+		if shardErr != nil { h.writeError(w, shardErr); return }
+		for _, shard := range shards {
+			if !shard.PrimaryHealthy { status = "degraded" }
+			for _, replica := range shard.Replicas { if !replica.Healthy { status = "degraded" } }
+		}
+	}
+	writeJSON(w, http.StatusOK, healthResponse{Status: status, Stats: stats})
 }
 
 func (h *Handler) getDocument(w http.ResponseWriter, request *http.Request) {
@@ -192,6 +236,9 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, cluster.ErrNotLeader):
 		status = http.StatusServiceUnavailable
 		message = "coordinator does not hold the active etcd leader lease"
+	case errors.Is(err, cluster.ErrPromotionUnavailable):
+		status = http.StatusConflict
+		message = err.Error()
 	case errors.Is(err, context.DeadlineExceeded):
 		status = http.StatusRequestTimeout
 		message = "request deadline exceeded"
