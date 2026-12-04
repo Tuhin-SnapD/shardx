@@ -2,7 +2,7 @@
 
 **ShardX is a distributed search engine built to make its reliability guarantees, failure behavior, and performance measurable.** It is designed around Go services, shard-local inverted indexes, and explicit coordination and replication protocols.
 
-> **Project status: Phase 2 implementation.** ShardX has a Go HTTP coordinator, gRPC shard nodes, fixed-count document routing, persistent shard-local indexes, and distributed BM25 search. Replication, etcd failover, caching, TLS, and production deployment are not implemented. No benchmark results are claimed.
+> **Project status: Phase 2 implementation.** ShardX has a Next.js operations console, native Go Route Handlers, a Go HTTP coordinator, gRPC shard nodes, fixed-count document routing, persistent shard-local indexes, and distributed BM25 search. Replication, etcd failover, caching, and TLS are not implemented. The Next.js Go runtime is experimental. No ShardX benchmark results are claimed.
 
 ## Goals
 
@@ -17,14 +17,17 @@ ShardX is a portfolio and engineering project. Its design aims to reflect produc
 
 ## Architecture
 
-The current cluster uses a statically configured coordinator and one primary node per logical shard. The coordinator owns document routing and distributed result merging; each node owns a Pebble index. etcd, Redis, and telemetry services remain planned components.
+The browser dashboard is a Next.js App Router app. Its `/api/*` Go Route Handlers run as native Go endpoints and forward to the existing Go coordinator, which owns document routing and distributed result merging. The coordinator talks to one primary node per logical shard; each node owns a Pebble index. The current gateway keeps the established coordinator as the single source of search and write semantics. etcd, Redis, and telemetry services remain planned components.
 
 ```mermaid
 flowchart LR
-    C[Clients] --> G[Coordinator / HTTP API]
-    G --> Q[Query fan-out and merge]
-    Q --> S1[Shard node]
-    Q --> S2[Shard node]
+    C[Browser / React dashboard] --> N[Next.js Go server]
+    N --> R[Native route.go handlers]
+    N --> U[Node.js React rendering]
+    R --> G[Go coordinator / HTTP API]
+    G --> Q[gRPC fan-out and merge]
+    Q --> S1[Shard node 0]
+    Q --> S2[Shard node 1]
     S1 --> P1[(Pebble shard 0)]
     S2 --> P2[(Pebble shard 1)]
 ```
@@ -33,6 +36,8 @@ flowchart LR
 
 | Component | Responsibility | Status |
 |---|---|---|
+| Operations console | Search lab, live cluster overview, document indexing, per-shard index counts | Next.js 16.6 canary, React, TypeScript |
+| Next.js Go routes | Same-origin API gateway from `/api/*` to the Go coordinator | Experimental `route.go` with Go `net/http` |
 | Coordinator | HTTP API, FNV-1a document routing, parallel query fan-out, corpus-stat aggregation, result merge | Implemented |
 | Shard node | Tokenization, inverted index, BM25 scoring, Pebble persistence, gRPC/Protobuf service | Implemented |
 | Cluster coordination | Membership, shard assignments, leases, leader terms, and failover | Planned with etcd |
@@ -103,7 +108,7 @@ Inter-node gRPC currently uses insecure transport for loopback development. Do n
 
 ## Local quickstart
 
-Requirements: Go 1.25.3 or newer. Start each process in a separate terminal from the repository root.
+Requirements: Go 1.25.3 or newer, Node.js, and npm. Start each process in a separate terminal from the repository root.
 
 Shard 0:
 
@@ -117,24 +122,33 @@ Shard 1:
 go run .\cmd\shardnode -shard-id 1 -grpc-listen-addr 127.0.0.1:9092 -data-dir .\data\shard-1
 ```
 
-Coordinator:
+Go coordinator:
 
 ```powershell
 go run .\cmd\shardx -listen-addr 127.0.0.1:8080 -shard-addrs '127.0.0.1:9091,127.0.0.1:9092'
 ```
 
-In another PowerShell window, index, search, and inspect cluster-wide counts:
+Dashboard in development:
 
 ```powershell
-$body = @{ title = 'Distributed search'; content = 'ShardX searches documents across shards with BM25.' } | ConvertTo-Json -Compress
-Invoke-RestMethod -Method Put -Uri 'http://127.0.0.1:8080/v1/documents/doc-1' -ContentType 'application/json' -Body $body
-Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/search?q=distributed&limit=10'
-Invoke-RestMethod -Uri 'http://127.0.0.1:8080/healthz'
+npm install
+$env:SHARDX_API_ORIGIN = 'http://127.0.0.1:8080'
+npm run dev
 ```
 
-The defaults bind to loopback. Use a distinct data directory for every shard ID. The coordinator checks each endpoint's shard ID at startup.
+Open `http://127.0.0.1:3000`. The coordinator and shard defaults bind to loopback. Use a distinct data directory for every shard ID. The coordinator checks each endpoint's shard ID at startup.
 
-Open [http://127.0.0.1:8080](http://127.0.0.1:8080) for the ShardX console. It is embedded in the coordinator binary and uses the live HTTP API to show aggregate index statistics, per-shard document counts, distributed BM25 search results, and document indexing and deletion. The console refreshes cluster state every 15 seconds.
+Production Go server:
+
+```powershell
+npm run build
+$env:SHARDX_API_ORIGIN = 'http://127.0.0.1:8080'
+npm run start:go
+```
+
+The project pins Next.js `16.6.0-canary.3` because the Go-based `next start --experimental-new-server` is currently a canary feature. The app enables `experimental.goRoutes` and uses Turbopack. Go route requests run natively; React rendering is still handled by Next.js's Node.js renderer and forwarded by the Go server. The Go route handlers proxy to `cmd/shardx`, so the coordinator process must also be running. In production, Go 1.24+ is needed at build time; the built route binary is included in the output.
+
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000) for the Next.js operations console. It uses the native Go route handlers to reach the running coordinator and shows aggregate index statistics, per-shard document counts, distributed BM25 search results, and document indexing and deletion. The console refreshes cluster state every 15 seconds. The same-origin `/api/*` routes return an upstream-unavailable response when the coordinator is stopped; start the coordinator and shard processes above for live cluster data.
 
 ## HTTP API
 
@@ -146,6 +160,8 @@ Open [http://127.0.0.1:8080](http://127.0.0.1:8080) for the ShardX console. It i
 | `GET /v1/search?q={query}&limit={n}` | Return up to 100 matching documents ranked with BM25. A missing or zero limit defaults to 10. | `200 OK` |
 | `GET /v1/cluster` | Return configured shard IDs and each shard's local document, term, and generation counts. | `200 OK` |
 | `GET /healthz` | Return coordinator health and summed shard document, token, and generation counts. | `200 OK` |
+
+The dashboard's native Go handlers expose same-origin routes at `/api/health`, `/api/cluster`, `/api/search`, and `/api/documents/{id}`. They forward to the corresponding coordinator endpoints so the existing Go coordinator remains the single source of business logic.
 
 Search matches any query term. Tokenization lowercases Unicode letters and numbers and splits on punctuation; it does not stem terms or remove stop words. Global BM25 statistics are collected for each request and are not cached.
 

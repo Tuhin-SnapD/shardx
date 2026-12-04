@@ -1,0 +1,22 @@
+{
+  "name": "shardx-console",
+  "version": "0.3.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --turbopack",
+    "build": "next build --turbopack",
+    "start": "next start",
+    "start:go": "next start --experimental-new-server"
+  },
+  "dependencies": {
+    "next": "16.6.0-canary.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "typescript": "^5.9.3"
+  }
+}

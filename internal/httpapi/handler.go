@@ -11,7 +11,6 @@ import (
 
 	"github.com/Tuhin-SnapD/shardx/internal/cluster"
 	"github.com/Tuhin-SnapD/shardx/internal/index"
-	"github.com/Tuhin-SnapD/shardx/internal/webui"
 )
 
 const maxRequestBody = 1<<20 + 512
@@ -62,7 +61,6 @@ func New(backend Backend, logger *slog.Logger) http.Handler {
 	mux.HandleFunc("PUT /v1/documents/{id}", handler.putDocument)
 	mux.HandleFunc("DELETE /v1/documents/{id}", handler.deleteDocument)
 	mux.HandleFunc("GET /v1/search", handler.search)
-	mux.Handle("GET /", webui.Handler())
 	return mux
 }
 
