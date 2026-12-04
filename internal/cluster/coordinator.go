@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/Tuhin-SnapD/shardx/internal/index"
+	"github.com/Tuhin-SnapD/shardx/internal/replication"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -19,7 +20,10 @@ const (
 	searchAttempts     = 3
 )
 
-var ErrShardUnavailable = errors.New("cluster: one or more shards unavailable")
+var (
+	ErrShardUnavailable   = errors.New("cluster: one or more shards unavailable")
+	ErrReplicaUnavailable = errors.New("cluster: replica acknowledgement failed")
+)
 
 type ShardClient interface {
 	ShardID() uint32
@@ -33,17 +37,31 @@ type ShardClient interface {
 }
 
 type Shard struct {
-	ID     uint32
-	Client ShardClient
+	ID                uint32
+	Client            ShardClient
+	ReplicationSource *replication.Node
+	Replicas          []*replication.Node
 }
 
 type ShardStats struct {
-	ID    uint32      `json:"id"`
-	Stats index.Stats `json:"stats"`
+	ID       uint32         `json:"id"`
+	Stats    index.Stats    `json:"stats"`
+	Replicas []ReplicaStats `json:"replicas"`
+}
+
+type ReplicaStats struct {
+	ID       string      `json:"id"`
+	Address  string      `json:"address"`
+	Healthy  bool        `json:"healthy"`
+	Sequence uint64      `json:"sequence"`
+	Lag      uint64      `json:"lag"`
+	Stats    index.Stats `json:"stats"`
+	Error    string      `json:"error,omitempty"`
 }
 
 type Coordinator struct {
-	shards []Shard
+	shards     []Shard
+	writeLocks []sync.Mutex
 }
 
 func NewCoordinator(shards []Shard) (*Coordinator, error) {
@@ -59,8 +77,11 @@ func NewCoordinator(shards []Shard) (*Coordinator, error) {
 		if shard.ID != uint32(i) || shard.Client.ShardID() != shard.ID {
 			return nil, fmt.Errorf("cluster: shard IDs must be contiguous from 0 and match their clients")
 		}
+		if len(shard.Replicas) > 0 && shard.ReplicationSource == nil {
+			return nil, fmt.Errorf("cluster: shard %d replicas require a primary replication endpoint", shard.ID)
+		}
 	}
-	return &Coordinator{shards: ordered}, nil
+	return &Coordinator{shards: ordered, writeLocks: make([]sync.Mutex, len(ordered))}, nil
 }
 
 func RouteDocumentID(id string, shardCount int) (uint32, error) {
@@ -77,7 +98,20 @@ func (c *Coordinator) Index(ctx context.Context, document index.Document) error 
 	if err != nil {
 		return err
 	}
-	return classifyShardError(shard.ID, shard.Client.Index(ctx, document))
+	c.writeLocks[shard.ID].Lock()
+	defer c.writeLocks[shard.ID].Unlock()
+	if err := shard.Client.Index(ctx, document); err != nil {
+		return classifyShardError(shard.ID, err)
+	}
+	if len(shard.Replicas) == 0 {
+		return nil
+	}
+	stats, err := shard.Client.Stats(ctx)
+	if err != nil {
+		return classifyShardError(shard.ID, err)
+	}
+	mutation := replication.Mutation{Sequence: stats.Generation, Operation: "index", Document: &document}
+	return c.replicateWrite(ctx, shard, mutation)
 }
 
 func (c *Coordinator) Delete(ctx context.Context, id string) error {
@@ -85,7 +119,27 @@ func (c *Coordinator) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return classifyShardError(shard.ID, shard.Client.Delete(ctx, id))
+	c.writeLocks[shard.ID].Lock()
+	defer c.writeLocks[shard.ID].Unlock()
+	if err := shard.Client.Delete(ctx, id); err != nil {
+		if errors.Is(err, index.ErrDocumentNotFound) && len(shard.Replicas) > 0 {
+			if stats, statsErr := shard.Client.Stats(ctx); statsErr == nil {
+				if syncErr := c.syncReplicaSnapshots(ctx, shard, stats.Generation); syncErr != nil {
+					return errors.Join(ErrReplicaUnavailable, syncErr)
+				}
+			}
+		}
+		return classifyShardError(shard.ID, err)
+	}
+	if len(shard.Replicas) == 0 {
+		return nil
+	}
+	stats, err := shard.Client.Stats(ctx)
+	if err != nil {
+		return classifyShardError(shard.ID, err)
+	}
+	mutation := replication.Mutation{Sequence: stats.Generation, Operation: "delete", DocumentID: id}
+	return c.replicateWrite(ctx, shard, mutation)
 }
 
 func (c *Coordinator) GetDocument(ctx context.Context, id string) (index.Document, error) {
@@ -127,9 +181,110 @@ func (c *Coordinator) GetShardStats(ctx context.Context) ([]ShardStats, error) {
 	}
 	shardStats := make([]ShardStats, len(c.shards))
 	for i, shard := range c.shards {
-		shardStats[i] = ShardStats{ID: shard.ID, Stats: localStats[i]}
+		replicas := make([]ReplicaStats, 0, len(shard.Replicas))
+		for replicaIndex, replica := range shard.Replicas {
+			replicaStats := ReplicaStats{ID: fmt.Sprintf("replica-%d", replicaIndex), Address: replica.Address()}
+			status, statusErr := replica.Status(ctx)
+			if statusErr != nil {
+				replicaStats.Error = statusErr.Error()
+				replicaStats.Lag = localStats[i].Generation
+			} else {
+				replicaStats.Healthy = status.Sequence == localStats[i].Generation
+				replicaStats.Sequence = status.Sequence
+				replicaStats.Stats = status.Stats
+				if status.Sequence < localStats[i].Generation {
+					replicaStats.Lag = localStats[i].Generation - status.Sequence
+				} else if status.Sequence > localStats[i].Generation {
+					replicaStats.Error = "replica sequence is ahead of primary"
+				}
+			}
+			replicas = append(replicas, replicaStats)
+		}
+		shardStats[i] = ShardStats{ID: shard.ID, Stats: localStats[i], Replicas: replicas}
 	}
 	return shardStats, nil
+}
+
+// RecoverReplicas reconciles configured replicas from an authoritative primary
+// snapshot before serving requests. A failed replica is reported but does not
+// prevent the coordinator from starting in a visibly degraded state.
+func (c *Coordinator) RecoverReplicas(ctx context.Context) error {
+	var failures []error
+	for _, shard := range c.shards {
+		if len(shard.Replicas) == 0 {
+			continue
+		}
+		stats, err := shard.Client.Stats(ctx)
+		if err != nil {
+			failures = append(failures, classifyShardError(shard.ID, err))
+			continue
+		}
+		if err := c.syncReplicaSnapshots(ctx, shard, stats.Generation); err != nil {
+			failures = append(failures, fmt.Errorf("shard %d: %w", shard.ID, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (c *Coordinator) replicateWrite(ctx context.Context, shard Shard, mutation replication.Mutation) error {
+	for _, replica := range shard.Replicas {
+		status, err := replica.Status(ctx)
+		if err != nil {
+			return errors.Join(ErrReplicaUnavailable, fmt.Errorf("shard %d replica %s status: %w", shard.ID, replica.Address(), err))
+		}
+		if status.Sequence > mutation.Sequence {
+			return errors.Join(ErrReplicaUnavailable, fmt.Errorf("shard %d replica sequence %d is ahead of primary sequence %d", shard.ID, status.Sequence, mutation.Sequence))
+		}
+		if status.Sequence == mutation.Sequence {
+			continue
+		}
+		if status.Sequence+1 == mutation.Sequence {
+			err = replica.Apply(ctx, mutation)
+		} else {
+			var snapshot index.Snapshot
+			snapshot, err = shard.ReplicationSource.Snapshot(ctx)
+			if err == nil {
+				err = replica.InstallSnapshot(ctx, snapshot)
+			}
+		}
+		if err != nil {
+			return errors.Join(ErrReplicaUnavailable, fmt.Errorf("shard %d replica %s: %w", shard.ID, replica.Address(), err))
+		}
+		status, err = replica.Status(ctx)
+		if err != nil {
+			return errors.Join(ErrReplicaUnavailable, fmt.Errorf("shard %d replica %s status after write: %w", shard.ID, replica.Address(), err))
+		}
+		if status.Sequence != mutation.Sequence {
+			return errors.Join(ErrReplicaUnavailable, fmt.Errorf("shard %d replica %s reported sequence %d after write; expected %d", shard.ID, replica.Address(), status.Sequence, mutation.Sequence))
+		}
+	}
+	return nil
+}
+
+func (c *Coordinator) syncReplicaSnapshots(ctx context.Context, shard Shard, primarySequence uint64) error {
+	snapshot, snapshotErr := shard.ReplicationSource.Snapshot(ctx)
+	if snapshotErr != nil {
+		return snapshotErr
+	}
+	if snapshot.Generation != primarySequence {
+		return fmt.Errorf("primary snapshot sequence %d changed from expected %d", snapshot.Generation, primarySequence)
+	}
+	for _, replica := range shard.Replicas {
+		status, err := replica.Status(ctx)
+		if err != nil {
+			return fmt.Errorf("replica %s status: %w", replica.Address(), err)
+		}
+		if status.Sequence == primarySequence {
+			continue
+		}
+		if status.Sequence > primarySequence {
+			return fmt.Errorf("replica %s sequence %d is ahead of primary %d", replica.Address(), status.Sequence, primarySequence)
+		}
+		if err := replica.InstallSnapshot(ctx, snapshot); err != nil {
+			return fmt.Errorf("install snapshot on replica %s: %w", replica.Address(), err)
+		}
+	}
+	return nil
 }
 
 func (c *Coordinator) Search(ctx context.Context, query string, limit int) ([]index.SearchHit, error) {

@@ -2,7 +2,7 @@
 
 **ShardX is a distributed search engine built to make its reliability guarantees, failure behavior, and performance measurable.** It is designed around Go services, shard-local inverted indexes, and explicit coordination and replication protocols.
 
-> **Project status: Phase 2 implementation.** ShardX has a Next.js operations console, native Go Route Handlers, a Go HTTP coordinator, gRPC shard nodes, fixed-count document routing, persistent shard-local indexes, and distributed BM25 search. Replication, etcd failover, caching, and TLS are not implemented. The Next.js Go runtime is experimental. No ShardX benchmark results are claimed.
+> **Project status: Phase 3 implementation.** ShardX has a Next.js operations console, native Go Route Handlers, a Go HTTP coordinator, fixed-count primary/replica shard pairs, persistent Pebble indexes, sequence-checked synchronous replication, snapshot recovery, and distributed BM25 search. Automatic promotion, etcd membership/fencing, elastic rebalancing, caching, and TLS are not implemented. The Next.js Go runtime is experimental. No ShardX benchmark results are claimed.
 
 ## Goals
 
@@ -17,7 +17,7 @@ ShardX is a portfolio and engineering project. Its design aims to reflect produc
 
 ## Architecture
 
-The browser dashboard is a Next.js App Router app. Its `/api/*` Go Route Handlers run as native Go endpoints and forward to the existing Go coordinator, which owns document routing and distributed result merging. The coordinator talks to one primary node per logical shard; each node owns a Pebble index. The current gateway keeps the established coordinator as the single source of search and write semantics. etcd, Redis, and telemetry services remain planned components.
+The browser dashboard is a Next.js App Router app. Its `/api/*` Go Route Handlers run as native Go endpoints and forward to the Go coordinator, which owns document routing, replication acknowledgements, and distributed result merging. Each logical shard has one primary and may have one synchronous replica; both own independent Pebble indexes. The coordinator sends reads to primaries and serializes mutations per shard before replicating them. A loopback-only HTTP control API carries replica status, ordered mutations, and recovery snapshots. etcd membership, automatic promotion, Redis, and telemetry remain planned components.
 
 ```mermaid
 flowchart LR
@@ -25,11 +25,15 @@ flowchart LR
     N --> R[Native route.go handlers]
     N --> U[Node.js React rendering]
     R --> G[Go coordinator / HTTP API]
-    G --> Q[gRPC fan-out and merge]
-    Q --> S1[Shard node 0]
-    Q --> S2[Shard node 1]
-    S1 --> P1[(Pebble shard 0)]
-    S2 --> P2[(Pebble shard 1)]
+    G --> Q[gRPC search fan-out]
+    Q --> S1[Shard 0 primary]
+    Q --> S2[Shard 1 primary]
+    G -->|sync write + sequence| R1[Shard 0 replica]
+    G -->|sync write + sequence| R2[Shard 1 replica]
+    S1 --> P1[(Pebble primary 0)]
+    S2 --> P2[(Pebble primary 1)]
+    R1 --> RP1[(Pebble replica 0)]
+    R2 --> RP2[(Pebble replica 1)]
 ```
 
 ### Components
@@ -38,10 +42,10 @@ flowchart LR
 |---|---|---|
 | Operations console | Search lab, live cluster overview, document indexing, per-shard index counts | Next.js 16.6 canary, React, TypeScript |
 | Next.js Go routes | Same-origin API gateway from `/api/*` to the Go coordinator | Experimental `route.go` with Go `net/http` |
-| Coordinator | HTTP API, FNV-1a document routing, parallel query fan-out, corpus-stat aggregation, result merge | Implemented |
-| Shard node | Tokenization, inverted index, BM25 scoring, Pebble persistence, gRPC/Protobuf service | Implemented |
+| Coordinator | HTTP API, FNV-1a routing, per-shard write ordering, synchronous replica acknowledgements, parallel query fan-out, global BM25 merge | Implemented |
+| Shard node | Tokenization, inverted index, BM25 scoring, Pebble persistence, gRPC/Protobuf data service, loopback replication API | Implemented |
 | Cluster coordination | Membership, shard assignments, leases, leader terms, and failover | Planned with etcd |
-| Replication | Replica writes, quorum acknowledgement, lag tracking, recovery | Planned |
+| Replication | One static replica per shard, two-copy acknowledgement, sequence tracking, lag reporting, atomic snapshot recovery | Implemented; no quorum or automatic promotion |
 | Query cache | Generation-aware query caching | Planned with Redis |
 | Telemetry | Prometheus metrics, Grafana dashboards, tracing | Planned |
 | Local environment | Multi-process dev setup | Manual commands below; Compose planned |
@@ -58,8 +62,10 @@ sequenceDiagram
     Client->>Coordinator: Index document
     Coordinator->>Coordinator: FNV-1a ID to shard mapping
     Coordinator->>Shard0: gRPC IndexDocument (selected by hash; example)
-    Shard0-->>Coordinator: Local Pebble write complete
-    Coordinator-->>Client: Index result
+    Shard0-->>Coordinator: Synced primary write + sequence
+    Coordinator->>Replica0: Apply mutation at sequence
+    Replica0-->>Coordinator: Synced replica acknowledgement
+    Coordinator-->>Client: Write acknowledged on both copies
 
     Client->>Coordinator: Search query
     par Collect corpus statistics
@@ -83,28 +89,33 @@ sequenceDiagram
 
 ## Data and query flow
 
-1. The coordinator maps a document ID to `hash/fnv` FNV-1a modulo the configured shard count.
-2. The selected shard tokenizes the document and atomically persists its document, postings, and local statistics in Pebble.
-3. Search first collects each shard's document count, token count, term document frequencies, and local generation.
-4. The coordinator combines those values into global BM25 inputs, then fans the query and snapshot generations out to all shards concurrently.
-5. Each shard verifies its generation, scores local documents with global BM25 statistics, and returns its local top K. The coordinator merges and trims the combined results.
+1. The coordinator maps a document ID to `hash/fnv` FNV-1a modulo the configured shard count and serializes writes for that logical shard.
+2. The primary tokenizes the document and atomically persists its document, postings, statistics, and next generation in Pebble.
+3. The coordinator sends that generation as the mutation sequence to the replica and acknowledges the HTTP write only after the replica's synced write completes.
+4. A replica accepts the next sequence, treats already-applied sequences as retries, and rejects gaps. When behind by more than one sequence, the coordinator installs a full primary snapshot atomically.
+5. Search collects statistics from every primary, combines global BM25 inputs, fans the query out concurrently, checks snapshot generations, and merges the ranked shard results.
 
 Shard IDs must be contiguous from zero and match the order of `-shard-addrs`. The shard count is fixed for the lifetime of the data directories; changing it remaps IDs and requires an explicit migration, which is not implemented.
 
 ## Reliability model
 
-Phase 2 behavior and limits:
+Phase 3 behavior and limits:
 
 | Event | Intended behavior |
 |---|---|
 | A shard is unavailable during search | Fail the search with HTTP `503`; global BM25 requires statistics from every shard. No partial response is returned. |
-| A primary fails | The static shard has no replica or automatic promotion; writes and searches that need it fail. |
-| A write is acknowledged | The selected node's local Pebble write is synced. There is no cross-node replication guarantee yet. |
+| A primary fails | The coordinator does not promote replicas. Reads and writes for that shard fail until an operator restores the primary or changes configuration. |
+| A write is acknowledged | The primary and its configured replica have both synced the mutation to Pebble. With no replica configured, the primary-only behavior from Phase 2 remains. |
+| A replica is unavailable during a write | The API returns HTTP `503`; the primary may already have committed. The next accepted write or coordinator restart attempts snapshot recovery before reporting the replica in sync. |
+| A replica misses several writes | The coordinator detects its sequence lag and replaces its index from an atomic snapshot exported by the primary. |
+| A replica receives a sequence gap | It rejects the mutation. The coordinator falls back to a full snapshot rather than applying out-of-order writes. |
 | A shard changes between the statistics and scoring requests | Its generation check rejects the stale snapshot; the coordinator retries the search up to three times. |
-| A node rejoins | It resumes from its local Pebble directory. There is no remote replica recovery. |
+| A replica rejoins | At coordinator startup or before the next mutation, it is reconciled from the primary's current snapshot. |
 | A network partition occurs | Requests fail when their shard RPC deadline expires; there is no consensus or fencing yet. |
 
 Inter-node gRPC currently uses insecure transport for loopback development. Do not expose shard ports to untrusted networks; TLS and authentication are future work.
+
+The replication control API accepts state-replacing snapshots and is intentionally bound to loopback. Keep `-replication-listen-addr` on `127.0.0.1` or `::1`; remote replication, authentication, encrypted transport, multiple replicas, quorum policies, and leader election are not implemented. Full snapshots are bounded to 128 MiB per request.
 
 ## Local quickstart
 
@@ -127,6 +138,40 @@ Go coordinator:
 ```powershell
 go run .\cmd\shardx -listen-addr 127.0.0.1:8080 -shard-addrs '127.0.0.1:9091,127.0.0.1:9092'
 ```
+
+### Phase 3: enable one replica per shard
+
+Stop the primary-only coordinator and shard-node processes above. Start two replica nodes in separate terminals. Replicas use the same logical shard ID as their primary, but their own gRPC port, replication API port, and Pebble directory.
+
+Shard 0 replica:
+
+```powershell
+go run .\cmd\shardnode -shard-id 0 -role replica -grpc-listen-addr 127.0.0.1:9093 -replication-listen-addr 127.0.0.1:9193 -data-dir .\data\replica-0
+```
+
+Shard 1 replica:
+
+```powershell
+go run .\cmd\shardnode -shard-id 1 -role replica -grpc-listen-addr 127.0.0.1:9094 -replication-listen-addr 127.0.0.1:9194 -data-dir .\data\replica-1
+```
+
+Restart the primary nodes with their loopback replication APIs enabled, each in its own terminal:
+
+```powershell
+go run .\cmd\shardnode -shard-id 0 -role primary -grpc-listen-addr 127.0.0.1:9091 -replication-listen-addr 127.0.0.1:9191 -data-dir .\data\shard-0
+```
+
+```powershell
+go run .\cmd\shardnode -shard-id 1 -role primary -grpc-listen-addr 127.0.0.1:9092 -replication-listen-addr 127.0.0.1:9192 -data-dir .\data\shard-1
+```
+
+Run the replicated coordinator:
+
+```powershell
+go run .\cmd\shardx -listen-addr 127.0.0.1:8080 -shard-addrs '127.0.0.1:9091,127.0.0.1:9092' -primary-replication-addrs 'http://127.0.0.1:9191,http://127.0.0.1:9192' -replica-addrs 'http://127.0.0.1:9193,http://127.0.0.1:9194'
+```
+
+On startup, the coordinator copies primary snapshots to replicas that are behind. The dashboard's shard topology shows each replica's health, sequence, and lag. A successful index or delete request waits for both copies. If a replica is down, the coordinator returns `503`; the primary may already have committed, and a later retry/restart attempts recovery. Replication API ports are loopback-only and must not be exposed to untrusted networks.
 
 Dashboard in development:
 
@@ -158,10 +203,10 @@ Open [http://127.0.0.1:3000](http://127.0.0.1:3000) for the Next.js operations c
 | `GET /v1/documents/{id}` | Return one indexed document. | `200 OK` |
 | `DELETE /v1/documents/{id}` | Delete a document and its postings. | `204 No Content` |
 | `GET /v1/search?q={query}&limit={n}` | Return up to 100 matching documents ranked with BM25. A missing or zero limit defaults to 10. | `200 OK` |
-| `GET /v1/cluster` | Return configured shard IDs and each shard's local document, term, and generation counts. | `200 OK` |
+| `GET /v1/cluster` | Return primary shard counts plus replica health, sequence, lag, and replica-local counts. | `200 OK` |
 | `GET /healthz` | Return coordinator health and summed shard document, token, and generation counts. | `200 OK` |
 
-The dashboard's native Go handlers expose same-origin routes at `/api/health`, `/api/cluster`, `/api/search`, and `/api/documents/{id}`. They forward to the corresponding coordinator endpoints so the existing Go coordinator remains the single source of business logic.
+The dashboard's native Go handlers expose same-origin routes at `/api/health`, `/api/cluster`, `/api/search`, and `/api/documents/{id}`. They forward to the corresponding coordinator endpoints so the Go coordinator remains the single source of business logic.
 
 Search matches any query term. Tokenization lowercases Unicode letters and numbers and splits on punctuation; it does not stem terms or remove stop words. Global BM25 statistics are collected for each request and are not cached.
 
@@ -189,7 +234,7 @@ Benchmarks will report p50, p95, and p99 latency, throughput, indexing rate, CPU
 |---|---|---|
 | 1 | Single-node indexing, Pebble persistence, tokenization, BM25, and search | Implemented |
 | 2 | Shard routing, gRPC contracts, parallel distributed search, and global BM25 merge | Implemented in source |
-| 3 | Primary/replica writes, acknowledgement rules, sequence tracking, and recovery | Planned |
+| 3 | One primary and replica per shard, synced write acknowledgements, sequence tracking, and snapshot recovery | Implemented in source |
 | 4 | etcd membership, leases, shard terms, fencing, and failover | Planned |
 | 5 | Redis caching, Prometheus metrics, structured logs, and Grafana dashboards | Planned |
 | 6 | Integration and chaos tests, load generator, reproducible benchmarks | Planned |
@@ -197,7 +242,7 @@ Benchmarks will report p50, p95, and p99 latency, throughput, indexing rate, CPU
 
 ## Repository status
 
-Phase 1 and Phase 2 source, unit tests, gRPC tests, and a multi-node HTTP integration test are present. Use `go test ./...` and `go vet ./...` with Go 1.25.3 or newer. Docker Compose, replication, etcd failover, caching, TLS, and production deployment remain planned.
+Phase 1 and Phase 2 unit, gRPC, and multi-node integration tests are present. Phase 3 adds synchronous replication, per-shard sequence checks, lag reporting, and full-snapshot recovery. Use `go test ./...` and `go vet ./...` with Go 1.25.3 or newer. Automatic failover, etcd fencing, caching, TLS, chaos tests, Docker Compose, and production deployment remain planned.
 
 ## Engineering principles
 

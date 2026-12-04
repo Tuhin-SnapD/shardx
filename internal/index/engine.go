@@ -68,9 +68,10 @@ type storedDocument struct {
 }
 
 type Engine struct {
-	store storage.Store
-	mu    sync.RWMutex
-	stats Stats
+	store         storage.Store
+	mu            sync.RWMutex
+	replicationMu sync.Mutex
+	stats         Stats
 }
 
 func New(store storage.Store) (*Engine, error) {

@@ -22,17 +22,25 @@ type service struct {
 	shardv1.UnimplementedShardServiceServer
 	engine  *index.Engine
 	shardID uint32
+	role    string
 }
 
 func New(engine *index.Engine, shardID uint32) (*grpc.Server, error) {
+	return NewWithRole(engine, shardID, "primary")
+}
+
+func NewWithRole(engine *index.Engine, shardID uint32, role string) (*grpc.Server, error) {
 	if engine == nil {
 		return nil, fmt.Errorf("grpcserver: index engine is required")
+	}
+	if role != "primary" && role != "replica" {
+		return nil, fmt.Errorf("grpcserver: role must be primary or replica")
 	}
 	server := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxReceiveMessage),
 		grpc.MaxSendMsgSize(maxSendMessage),
 	)
-	shardv1.RegisterShardServiceServer(server, &service{engine: engine, shardID: shardID})
+	shardv1.RegisterShardServiceServer(server, &service{engine: engine, shardID: shardID, role: role})
 	return server, nil
 }
 
@@ -41,6 +49,9 @@ func (s *service) GetNodeInfo(context.Context, *shardv1.Empty) (*shardv1.NodeInf
 }
 
 func (s *service) IndexDocument(ctx context.Context, request *shardv1.IndexDocumentRequest) (*shardv1.IndexDocumentResponse, error) {
+	if s.role != "primary" {
+		return nil, status.Error(codes.PermissionDenied, "replica writes must use the replication API")
+	}
 	if request.GetDocument() == nil {
 		return nil, status.Error(codes.InvalidArgument, "document is required")
 	}
@@ -52,6 +63,9 @@ func (s *service) IndexDocument(ctx context.Context, request *shardv1.IndexDocum
 }
 
 func (s *service) DeleteDocument(ctx context.Context, request *shardv1.DeleteDocumentRequest) (*shardv1.Empty, error) {
+	if s.role != "primary" {
+		return nil, status.Error(codes.PermissionDenied, "replica writes must use the replication API")
+	}
 	if err := s.engine.Delete(ctx, request.GetDocumentId()); err != nil {
 		return nil, toStatusError(err)
 	}

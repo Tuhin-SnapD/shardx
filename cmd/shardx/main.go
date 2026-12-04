@@ -15,25 +15,39 @@ import (
 
 	"github.com/Tuhin-SnapD/shardx/internal/cluster"
 	"github.com/Tuhin-SnapD/shardx/internal/httpapi"
+	"github.com/Tuhin-SnapD/shardx/internal/replication"
 	"github.com/Tuhin-SnapD/shardx/internal/transport/grpcclient"
 )
 
 func main() {
 	listenAddr := flag.String("listen-addr", "127.0.0.1:8080", "HTTP listen address")
 	shardAddresses := flag.String("shard-addrs", "", "comma-separated shard gRPC addresses in shard ID order")
+	primaryReplicationAddresses := flag.String("primary-replication-addrs", "", "comma-separated primary replication HTTP addresses in shard ID order")
+	replicaAddresses := flag.String("replica-addrs", "", "comma-separated replica replication HTTP addresses in shard ID order")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(*listenAddr, *shardAddresses, logger); err != nil {
+	if err := run(*listenAddr, *shardAddresses, *primaryReplicationAddresses, *replicaAddresses, logger); err != nil {
 		logger.Error("ShardX coordinator stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(listenAddr, shardAddresses string, logger *slog.Logger) error {
+func run(listenAddr, shardAddresses, primaryReplicationAddresses, replicaAddresses string, logger *slog.Logger) error {
 	addresses := strings.Split(shardAddresses, ",")
 	if strings.TrimSpace(shardAddresses) == "" {
 		return fmt.Errorf("-shard-addrs is required; start shard nodes and list their gRPC addresses in shard ID order")
+	}
+	primaryReplication, err := parseAddresses(primaryReplicationAddresses, len(addresses))
+	if err != nil {
+		return fmt.Errorf("-primary-replication-addrs: %w", err)
+	}
+	replicas, err := parseAddresses(replicaAddresses, len(addresses))
+	if err != nil {
+		return fmt.Errorf("-replica-addrs: %w", err)
+	}
+	if (len(primaryReplication) == 0) != (len(replicas) == 0) {
+		return fmt.Errorf("-primary-replication-addrs and -replica-addrs must be configured together")
 	}
 	shards := make([]cluster.Shard, 0, len(addresses))
 	for i, address := range addresses {
@@ -47,7 +61,24 @@ func run(listenAddr, shardAddresses string, logger *slog.Logger) error {
 			}
 			return fmt.Errorf("connect shard %d: %w", i, err)
 		}
-		shards = append(shards, cluster.Shard{ID: uint32(i), Client: client})
+		shard := cluster.Shard{ID: uint32(i), Client: client}
+		if len(replicas) > 0 {
+			source, sourceErr := replication.NewNode(primaryReplication[i], uint32(i), "primary")
+			if sourceErr != nil {
+				_ = client.Close()
+				closeShardClients(shards)
+				return fmt.Errorf("configure primary replication endpoint for shard %d: %w", i, sourceErr)
+			}
+			replica, replicaErr := replication.NewNode(replicas[i], uint32(i), "replica")
+			if replicaErr != nil {
+				_ = client.Close()
+				closeShardClients(shards)
+				return fmt.Errorf("configure replica endpoint for shard %d: %w", i, replicaErr)
+			}
+			shard.ReplicationSource = source
+			shard.Replicas = []*replication.Node{replica}
+		}
+		shards = append(shards, shard)
 	}
 	coordinator, err := cluster.NewCoordinator(shards)
 	if err != nil {
@@ -55,6 +86,9 @@ func run(listenAddr, shardAddresses string, logger *slog.Logger) error {
 			_ = shard.Client.Close()
 		}
 		return err
+	}
+	if err := coordinator.RecoverReplicas(context.Background()); err != nil {
+		logger.Warn("replica recovery incomplete; writes will require replica acknowledgements", "error", err)
 	}
 	defer func() {
 		if err := coordinator.Close(); err != nil {
@@ -98,4 +132,27 @@ func run(listenAddr, shardAddresses string, logger *slog.Logger) error {
 	}
 	logger.Info("ShardX coordinator shut down cleanly")
 	return nil
+}
+
+func parseAddresses(value string, expected int) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	addresses := strings.Split(value, ",")
+	if len(addresses) != expected {
+		return nil, fmt.Errorf("got %d addresses for %d shards", len(addresses), expected)
+	}
+	for i := range addresses {
+		addresses[i] = strings.TrimSpace(addresses[i])
+		if addresses[i] == "" {
+			return nil, fmt.Errorf("address %d is empty", i)
+		}
+	}
+	return addresses, nil
+}
+
+func closeShardClients(shards []cluster.Shard) {
+	for _, shard := range shards {
+		_ = shard.Client.Close()
+	}
 }

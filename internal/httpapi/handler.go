@@ -178,6 +178,9 @@ func (h *Handler) writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, cluster.ErrShardUnavailable):
 		status = http.StatusServiceUnavailable
 		message = "one or more search shards are unavailable"
+	case errors.Is(err, cluster.ErrReplicaUnavailable):
+		status = http.StatusServiceUnavailable
+		message = "replica did not acknowledge the write; the primary may have committed it"
 	case errors.Is(err, context.DeadlineExceeded):
 		status = http.StatusRequestTimeout
 		message = "request deadline exceeded"
