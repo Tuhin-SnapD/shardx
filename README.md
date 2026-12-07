@@ -266,4 +266,4 @@ Phase 1 and Phase 2 unit, gRPC, and multi-node integration tests are present. Ph
 
 ## License
 
-No license has been selected yet. Until one is added, all rights are reserved.
+MIT, see LICENSE
