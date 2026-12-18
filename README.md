@@ -1,8 +1,57 @@
 # ShardX
 
-**ShardX is a distributed search engine built to make its reliability guarantees, failure behavior, and performance measurable.** It is designed around Go services, shard-local inverted indexes, and explicit coordination and replication protocols.
+[![CI](https://github.com/Tuhin-SnapD/shardx/actions/workflows/central-ci.yml/badge.svg)](https://github.com/Tuhin-SnapD/shardx/actions/workflows/central-ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Go 1.25+](https://img.shields.io/badge/go-1.25%2B-00ADD8.svg)](go.mod)
+[![Status](https://img.shields.io/badge/status-phase%204-orange.svg)](#development-roadmap)
 
-> **Project status: Phase 4 implementation.** ShardX has a Next.js operations console, native Go Route Handlers, distributed BM25 search, synchronous primary/replica replication with snapshot recovery, optional etcd coordinator election with persisted write fencing, and a zero-lag primary handoff action in the UI. Automatic promotion during a node outage, elastic rebalancing, caching, and TLS are not implemented. The Next.js Go runtime is experimental. No ShardX benchmark results are claimed.
+**A distributed search engine in Go where the reliability guarantees are measurable: sharded BM25 search, synchronous primary/replica writes, and etcd-coordinated leadership.**
+
+![ShardX operations console: cluster overview, search lab, shard topology](screenshot.png)
+
+The console above is real: two Pebble-backed shards, a Go coordinator fanning searches out over gRPC, global BM25 statistics merged per query, and per-shard replication health in one view.
+
+> **Status: phase 4.** Sharding, distributed BM25, synchronous replication with snapshot recovery, and optional etcd election with persisted write fencing work today. Automatic promotion after a node outage, elastic rebalancing, caching, TLS and published benchmarks are not implemented. The Next.js Go runtime is experimental. No benchmark numbers are claimed anywhere in this repository. See [Development roadmap](#development-roadmap).
+
+## Quickstart
+
+Requirements: Go 1.25.3 or newer, Node.js 20+ and npm. Start each process in its own terminal from the repository root.
+
+```bash
+# terminal 1 - shard 0
+go run ./cmd/shardnode -shard-id 0 -grpc-listen-addr 127.0.0.1:9091 -data-dir ./data/shard-0
+```
+
+```bash
+# terminal 2 - shard 1
+go run ./cmd/shardnode -shard-id 1 -grpc-listen-addr 127.0.0.1:9092 -data-dir ./data/shard-1
+```
+
+```bash
+# terminal 3 - coordinator (HTTP API on 127.0.0.1:8080)
+go run ./cmd/shardx -listen-addr 127.0.0.1:8080 -shard-addrs '127.0.0.1:9091,127.0.0.1:9092'
+```
+
+```bash
+# terminal 4 - operations console on http://127.0.0.1:3000
+npm install
+export SHARDX_API_ORIGIN=http://127.0.0.1:8080
+npm run dev
+```
+
+Index a document and search it:
+
+```bash
+curl -s -X PUT http://127.0.0.1:8080/v1/documents/doc-1 \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Distributed search","content":"ShardX indexes documents and ranks them with BM25 across shards."}'
+
+curl -s 'http://127.0.0.1:8080/v1/search?q=distributed%20search&limit=5'
+```
+
+Windows: the same flags work with backslash paths, e.g. `go run .\cmd\shardnode -shard-id 0 ... -data-dir .\data\shard-0`, and `$env:SHARDX_API_ORIGIN` instead of `export`.
+
+Replicas, etcd election and the planned handoff are covered in [Local quickstart](#local-quickstart). Tests: `go test ./...`.
 
 ## Goals
 
@@ -222,13 +271,15 @@ Search matches any query term. Tokenization lowercases Unicode letters and numbe
 
 ## Technology choices
 
-- **Go** for services, concurrency, and the custom load generator.
+Built with:
+
+- **Go** for the coordinator and shard nodes, concurrency, and the test harness.
 - **gRPC and Protocol Buffers** for versioned inter-node contracts.
 - **etcd** for cluster metadata, membership, leases, and leadership coordination.
 - **Pebble** for embedded persistent shard data.
-- **Redis** for query caching.
-- **Prometheus and Grafana** for metrics and dashboards.
-- **Docker Compose** for local cluster orchestration.
+- **Next.js** for the operations console, with native Go route handlers for `/api/*`.
+
+Planned, not in the codebase yet: Redis query caching, Prometheus metrics and Grafana dashboards, Docker Compose for local orchestration, and a published load generator.
 
 Storage and shard transport are behind interfaces so routing and query behavior can be tested independently of the network.
 

@@ -1,0 +1,31 @@
+name: Feature or benchmark proposal
+description: Propose a capability, a failure test, or a benchmark
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve
+      description: The operational question you cannot answer today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: The behaviour, the failure mode it covers, or the benchmark design (dataset, hardware, query mix).
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Routing and sharding
+        - Replication and recovery
+        - Coordination and election
+        - Storage and indexing
+        - HTTP API
+        - Console
+        - Benchmarks and load generation
+        - Documentation
