@@ -1,0 +1,39 @@
+name: Bug report
+description: A behaviour, durability or correctness problem in ShardX
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What did the cluster do, and what should it have done?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact commands and flags for each process.
+      placeholder: |
+        shard 0: go run ./cmd/shardnode -shard-id 0 ...
+        shard 1: go run ./cmd/shardnode -shard-id 1 ...
+        coordinator: go run ./cmd/shardx ...
+        request: curl -X PUT ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: Which guarantee in the README does this violate, if any?
+  - type: input
+    id: version
+    attributes:
+      label: Commit or version
+      placeholder: main @ a1b2c3d
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Coordinator and shard-node output around the failure.
+      render: shell
