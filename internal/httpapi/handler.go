@@ -130,10 +130,19 @@ func (h *Handler) health(w http.ResponseWriter, request *http.Request) {
 	status := "ok"
 	if backend, ok := h.backend.(clusterOverview); ok {
 		shards, shardErr := backend.GetShardStats(request.Context())
-		if shardErr != nil { h.writeError(w, shardErr); return }
+		if shardErr != nil {
+			h.writeError(w, shardErr)
+			return
+		}
 		for _, shard := range shards {
-			if !shard.PrimaryHealthy { status = "degraded" }
-			for _, replica := range shard.Replicas { if !replica.Healthy { status = "degraded" } }
+			if !shard.PrimaryHealthy {
+				status = "degraded"
+			}
+			for _, replica := range shard.Replicas {
+				if !replica.Healthy {
+					status = "degraded"
+				}
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, healthResponse{Status: status, Stats: stats})

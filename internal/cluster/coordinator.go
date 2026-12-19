@@ -417,14 +417,18 @@ func (c *Coordinator) GetShardStats(ctx context.Context) ([]ShardStats, error) {
 		}(i, shard)
 	}
 	statsGroup.Wait()
-	if err := ctx.Err(); err != nil { return nil, err }
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	status := c.CoordinationStatus(ctx)
 	promotionAllowed := c.leadership == nil || status.State == "leader"
 	shardStats := make([]ShardStats, len(shards))
 	for i, shard := range shards {
 		primaryHealthy := primaryErrors[i] == nil
 		primaryError := ""
-		if primaryErrors[i] != nil { primaryError = primaryErrors[i].Error() }
+		if primaryErrors[i] != nil {
+			primaryError = primaryErrors[i].Error()
+		}
 		if primaryHealthy && shard.ReplicationSource != nil {
 			if _, statusErr := shard.ReplicationSource.Status(ctx); statusErr != nil {
 				primaryError = statusErr.Error()
