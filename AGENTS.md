@@ -52,6 +52,7 @@ Running a cluster locally: three terminals (two shard nodes, one coordinator), t
 ## Note on the Next.js console
 
 The console pins a canary Next.js whose conventions differ from older versions. `next dev` rewrites part of this file with its own agent notes; those notes follow at the end and should be kept.
+
 <!-- BEGIN:nextjs-agent-rules -->
 
 ## This is NOT the Next.js you know
