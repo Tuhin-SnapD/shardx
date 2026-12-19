@@ -1,0 +1,35 @@
+name: tree-setup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Format the Go tree
+        run: |
+          gofmt -w .
+          git add -A
+          git diff --cached --quiet || git commit -m "style: gofmt the Go tree"
+          git push
+      - name: Format the console with prettier
+        run: |
+          npx --yes prettier@3.6.2 --write .
+          git add -A
+          git diff --cached --quiet || git commit -m "style: format the console with prettier"
+          git push
