@@ -87,17 +87,17 @@ flowchart LR
 
 ### Components
 
-| Component | Responsibility | Status |
-|---|---|---|
-| Operations console | Search lab, live cluster overview, document indexing, per-shard index counts | Next.js 16.6 canary, React, TypeScript |
-| Next.js Go routes | Same-origin API gateway from `/api/*` to the Go coordinator | Experimental `route.go` with Go `net/http` |
-| Coordinator | HTTP API, FNV-1a routing, per-shard write ordering, synchronous replica acknowledgements, parallel query fan-out, global BM25 merge | Implemented |
-| Shard node | Tokenization, inverted index, BM25 scoring, Pebble persistence, gRPC/Protobuf data service, loopback replication API | Implemented |
-| Cluster coordination | Coordinator membership, leases, leader election, live lease checks, and persisted write fencing | Implemented with optional etcd; shard assignments stay static |
-| Replication | One static replica per shard, two-copy acknowledgement, sequence tracking, lag reporting, atomic snapshot recovery | Implemented; no quorum or automatic promotion |
-| Query cache | Generation-aware query caching | Planned with Redis |
-| Telemetry | Prometheus metrics, Grafana dashboards, tracing | Planned |
-| Local environment | Multi-process dev setup | Manual commands below; Compose planned |
+| Component            | Responsibility                                                                                                                      | Status                                                        |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Operations console   | Search lab, live cluster overview, document indexing, per-shard index counts                                                        | Next.js 16.6 canary, React, TypeScript                        |
+| Next.js Go routes    | Same-origin API gateway from `/api/*` to the Go coordinator                                                                         | Experimental `route.go` with Go `net/http`                    |
+| Coordinator          | HTTP API, FNV-1a routing, per-shard write ordering, synchronous replica acknowledgements, parallel query fan-out, global BM25 merge | Implemented                                                   |
+| Shard node           | Tokenization, inverted index, BM25 scoring, Pebble persistence, gRPC/Protobuf data service, loopback replication API                | Implemented                                                   |
+| Cluster coordination | Coordinator membership, leases, leader election, live lease checks, and persisted write fencing                                     | Implemented with optional etcd; shard assignments stay static |
+| Replication          | One static replica per shard, two-copy acknowledgement, sequence tracking, lag reporting, atomic snapshot recovery                  | Implemented; no quorum or automatic promotion                 |
+| Query cache          | Generation-aware query caching                                                                                                      | Planned with Redis                                            |
+| Telemetry            | Prometheus metrics, Grafana dashboards, tracing                                                                                     | Planned                                                       |
+| Local environment    | Multi-process dev setup                                                                                                             | Manual commands below; Compose planned                        |
 
 ### Component interactions
 
@@ -150,17 +150,17 @@ Shard IDs must be contiguous from zero and match the order of `-shard-addrs`. Th
 
 Phase 3 behavior and limits:
 
-| Event | Intended behavior |
-|---|---|
-| A shard is unavailable during search | Fail the search with HTTP `503`; global BM25 requires statistics from every shard. No partial response is returned. |
-| A primary fails | The coordinator does not promote replicas. Reads and writes for that shard fail until an operator restores the primary or changes configuration. |
-| A write is acknowledged | The primary and its configured replica have both synced the mutation to Pebble. With no replica configured, the primary-only behavior from Phase 2 remains. |
-| A replica is unavailable during a write | The API returns HTTP `503`; the primary may already have committed. The next accepted write or coordinator restart attempts snapshot recovery before reporting the replica in sync. |
-| A replica misses several writes | The coordinator detects its sequence lag and replaces its index from an atomic snapshot exported by the primary. |
-| A replica receives a sequence gap | It rejects the mutation. The coordinator falls back to a full snapshot rather than applying out-of-order writes. |
-| A shard changes between the statistics and scoring requests | Its generation check rejects the stale snapshot; the coordinator retries the search up to three times. |
-| A replica rejoins | At coordinator startup or before the next mutation, it is reconciled from the primary's current snapshot. |
-| A network partition occurs | Requests fail when their shard RPC deadline expires; there is no consensus or fencing yet. |
+| Event                                                       | Intended behavior                                                                                                                                                                   |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A shard is unavailable during search                        | Fail the search with HTTP `503`; global BM25 requires statistics from every shard. No partial response is returned.                                                                 |
+| A primary fails                                             | The coordinator does not promote replicas. Reads and writes for that shard fail until an operator restores the primary or changes configuration.                                    |
+| A write is acknowledged                                     | The primary and its configured replica have both synced the mutation to Pebble. With no replica configured, the primary-only behavior from Phase 2 remains.                         |
+| A replica is unavailable during a write                     | The API returns HTTP `503`; the primary may already have committed. The next accepted write or coordinator restart attempts snapshot recovery before reporting the replica in sync. |
+| A replica misses several writes                             | The coordinator detects its sequence lag and replaces its index from an atomic snapshot exported by the primary.                                                                    |
+| A replica receives a sequence gap                           | It rejects the mutation. The coordinator falls back to a full snapshot rather than applying out-of-order writes.                                                                    |
+| A shard changes between the statistics and scoring requests | Its generation check rejects the stale snapshot; the coordinator retries the search up to three times.                                                                              |
+| A replica rejoins                                           | At coordinator startup or before the next mutation, it is reconciled from the primary's current snapshot.                                                                           |
+| A network partition occurs                                  | Requests fail when their shard RPC deadline expires; there is no consensus or fencing yet.                                                                                          |
 
 Inter-node gRPC currently uses insecure transport for loopback development. Do not expose shard ports to untrusted networks; TLS and authentication are future work.
 
@@ -256,14 +256,14 @@ Open [http://127.0.0.1:3000](http://127.0.0.1:3000) for the Next.js operations c
 
 ## HTTP API
 
-| Method and path | Behavior | Success |
-|---|---|---|
-| `PUT /v1/documents/{id}` | Create or replace a document. Body fields: `title`, `content`, and optional matching `id`. | `204 No Content` |
-| `GET /v1/documents/{id}` | Return one indexed document. | `200 OK` |
-| `DELETE /v1/documents/{id}` | Delete a document and its postings. | `204 No Content` |
-| `GET /v1/search?q={query}&limit={n}` | Return up to 100 matching documents ranked with BM25. A missing or zero limit defaults to 10. | `200 OK` |
-| `GET /v1/cluster` | Return primary shard counts plus replica health, sequence, lag, and replica-local counts. | `200 OK` |
-| `GET /healthz` | Return coordinator health and summed shard document, token, and generation counts. | `200 OK` |
+| Method and path                      | Behavior                                                                                      | Success          |
+| ------------------------------------ | --------------------------------------------------------------------------------------------- | ---------------- |
+| `PUT /v1/documents/{id}`             | Create or replace a document. Body fields: `title`, `content`, and optional matching `id`.    | `204 No Content` |
+| `GET /v1/documents/{id}`             | Return one indexed document.                                                                  | `200 OK`         |
+| `DELETE /v1/documents/{id}`          | Delete a document and its postings.                                                           | `204 No Content` |
+| `GET /v1/search?q={query}&limit={n}` | Return up to 100 matching documents ranked with BM25. A missing or zero limit defaults to 10. | `200 OK`         |
+| `GET /v1/cluster`                    | Return primary shard counts plus replica health, sequence, lag, and replica-local counts.     | `200 OK`         |
+| `GET /healthz`                       | Return coordinator health and summed shard document, token, and generation counts.            | `200 OK`         |
 
 The dashboard's native Go handlers expose same-origin routes at `/api/health`, `/api/cluster`, `/api/search`, and `/api/documents/{id}`. They forward to the corresponding coordinator endpoints so the Go coordinator remains the single source of business logic.
 
@@ -291,15 +291,15 @@ Benchmarks will report p50, p95, and p99 latency, throughput, indexing rate, CPU
 
 ## Development roadmap
 
-| Phase | Deliverable | Status |
-|---|---|---|
-| 1 | Single-node indexing, Pebble persistence, tokenization, BM25, and search | Implemented |
-| 2 | Shard routing, gRPC contracts, parallel distributed search, and global BM25 merge | Implemented in source |
-| 3 | One primary and replica per shard, synced write acknowledgements, sequence tracking, and snapshot recovery | Implemented in source |
-| 4 | etcd coordinator membership, leases, election terms, persisted fencing, and zero-lag replica handoff | Implemented in source; automatic outage promotion remains planned |
-| 5 | Redis caching, Prometheus metrics, structured logs, and Grafana dashboards | Planned |
-| 6 | Integration and chaos tests, load generator, reproducible benchmarks | Planned |
-| 7 | Docker Compose setup, CI, operations and architecture documentation | Planned |
+| Phase | Deliverable                                                                                                | Status                                                            |
+| ----- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| 1     | Single-node indexing, Pebble persistence, tokenization, BM25, and search                                   | Implemented                                                       |
+| 2     | Shard routing, gRPC contracts, parallel distributed search, and global BM25 merge                          | Implemented in source                                             |
+| 3     | One primary and replica per shard, synced write acknowledgements, sequence tracking, and snapshot recovery | Implemented in source                                             |
+| 4     | etcd coordinator membership, leases, election terms, persisted fencing, and zero-lag replica handoff       | Implemented in source; automatic outage promotion remains planned |
+| 5     | Redis caching, Prometheus metrics, structured logs, and Grafana dashboards                                 | Planned                                                           |
+| 6     | Integration and chaos tests, load generator, reproducible benchmarks                                       | Planned                                                           |
+| 7     | Docker Compose setup, CI, operations and architecture documentation                                        | Planned                                                           |
 
 ## Repository status
 
