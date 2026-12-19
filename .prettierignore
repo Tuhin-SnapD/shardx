@@ -1,5 +1,7 @@
 node_modules/
-dist/
 .next/
+dist/
 package-lock.json
 *.min.js
+# Workflow YAML is generated and GITHUB_TOKEN cannot push changes under .github/
+.github/
