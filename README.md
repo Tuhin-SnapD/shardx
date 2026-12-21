@@ -51,7 +51,7 @@ curl -s 'http://127.0.0.1:8080/v1/search?q=distributed%20search&limit=5'
 
 Windows: the same flags work with backslash paths, e.g. `go run .\cmd\shardnode -shard-id 0 ... -data-dir .\data\shard-0`, and `$env:SHARDX_API_ORIGIN` instead of `export`.
 
-Replicas, etcd election and the planned handoff are covered in [Local quickstart](#local-quickstart). Tests: `go test ./...`.
+Replicas, etcd election and the planned handoff are covered in [Local quickstart](#local-quickstart). Tests: `go test ./...` from the root, plus the route packages in `app/api` (`cd app/api && go test ./cluster ./health ./search`).
 
 ## Goals
 
@@ -254,6 +254,8 @@ The project pins Next.js `16.6.0-canary.3` because the Go-based `next start --ex
 
 Open [http://127.0.0.1:3000](http://127.0.0.1:3000) for the Next.js operations console. It uses the native Go route handlers to reach the running coordinator and shows aggregate index statistics, per-shard document counts, distributed BM25 search results, and document indexing and deletion. The console refreshes cluster state every 15 seconds. The same-origin `/api/*` routes return an upstream-unavailable response when the coordinator is stopped; start the coordinator and shard processes above for live cluster data.
 
+The backend and the Next.js Go route handlers are separate Go modules. The root module builds the coordinator and shard nodes with `go build ./...`, `go vet ./...`, and `go test ./...`. The `app/api` module builds the static route packages with `cd app/api && go build ./cluster ./health ./search` and the matching vet/test commands. Next.js compiles the dynamic `/api/documents/[id]` route from a virtual package path during `next build`; `[id]` is not a valid Go import path, so `app/api` is excluded from the root `./...` pattern.
+
 ## HTTP API
 
 | Method and path                      | Behavior                                                                                      | Success          |
@@ -303,7 +305,7 @@ Benchmarks will report p50, p95, and p99 latency, throughput, indexing rate, CPU
 
 ## Repository status
 
-Phase 1 and Phase 2 unit, gRPC, and multi-node integration tests are present. Phase 3 adds synchronous replication and snapshot recovery. Phase 4 adds optional etcd coordinator election, persisted fencing, and a planned zero-lag primary handoff available from the dashboard. Use `go test ./...` and `go vet ./...` with Go 1.25.3 or newer. Automatic outage promotion, caching, TLS, chaos tests, Docker Compose, and production deployment remain planned.
+Phase 1 and Phase 2 unit, gRPC, and multi-node integration tests are present. Phase 3 adds synchronous replication and snapshot recovery. Phase 4 adds optional etcd coordinator election, persisted fencing, and a planned zero-lag primary handoff available from the dashboard. Use `go test ./...` and `go vet ./...` from the root, and `go test ./cluster ./health ./search` and `go vet ./cluster ./health ./search` in `app/api`, with Go 1.25.3 or newer. Automatic outage promotion, caching, TLS, chaos tests, Docker Compose, and production deployment remain planned.
 
 ## Engineering principles
 
