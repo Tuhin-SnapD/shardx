@@ -9,7 +9,7 @@
     "start:go": "next start --experimental-new-server"
   },
   "dependencies": {
-    "next": "16.6.0-canary.3",
+    "next": "16.6.0-canary.24",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
