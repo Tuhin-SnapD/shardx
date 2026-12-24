@@ -161,6 +161,7 @@ Phase 3 behavior and limits:
 | A shard changes between the statistics and scoring requests | Its generation check rejects the stale snapshot; the coordinator retries the search up to three times.                                                                              |
 | A replica rejoins                                           | At coordinator startup or before the next mutation, it is reconciled from the primary's current snapshot.                                                                           |
 | A network partition occurs                                  | Requests fail when their shard RPC deadline expires; there is no consensus or fencing yet.                                                                                          |
+| A role change arrives without a fencing term                | It is rejected with HTTP `400`; the runtime role is unchanged.                                                                                                                      |
 
 Inter-node gRPC currently uses insecure transport for loopback development. Do not expose shard ports to untrusted networks; TLS and authentication are future work.
 
