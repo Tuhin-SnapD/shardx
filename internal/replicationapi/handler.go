@@ -149,6 +149,10 @@ func (h *handler) setRole(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("coordinator term and a valid role are required"))
 		return
 	}
+	if request.Term == 0 {
+		writeError(w, http.StatusBadRequest, errors.New("positive fencing term is required"))
+		return
+	}
 	if err := h.engine.FenceTerm(request.Term); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
