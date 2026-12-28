@@ -1,6 +1,6 @@
 module github.com/Tuhin-SnapD/shardx/app/api
 
-go 1.25.3
+go 1.26.0
 
 require github.com/Tuhin-SnapD/shardx v0.0.0
 
